@@ -225,6 +225,9 @@ Workspace WorkspaceBuffer::view(const WorkspaceOptions& options, void* memory, s
 void WorkspaceBuffer::initialize(const Workspace& w, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(w.r, 0, std::size_t(w.options.max_tokens) *
                             dims::kGrLowRankPadded * sizeof(__nv_bfloat16), stream));
+  if (w.moe_decode.route_done) {
+    CUDA_CHECK(cudaMemsetAsync(w.moe_decode.route_done, 0, sizeof(std::uint32_t), stream));
+  }
 }
 
 WorkspaceBuffer::WorkspaceBuffer(const WorkspaceOptions& options) {

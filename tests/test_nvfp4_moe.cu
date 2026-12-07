@@ -441,11 +441,79 @@ void test_quantizers() {
     require(fp8_fp4_rel < 0.16, "FP8->NVFP4 expert quantization error too large");
 }
 
+#if defined(QWENGINE_SYCL)
+void test_moe_router_route_fused() {
+    constexpr int kH = dims::kHidden;
+    constexpr int kRld = dims::kRouterRows;
+    constexpr int kTopK = dims::kTopK;
+    std::mt19937 rng(321);
+    std::normal_distribution<float> dist(0.0f, 0.25f);
+
+    std::vector<__nv_bfloat16> h_w(std::size_t(kRld) * kH);
+    for (auto& v : h_w) v = __float2bfloat16(dist(rng));
+    DeviceBuffer d_w(h_w.size() * sizeof(__nv_bfloat16));
+    CUDA_CHECK(cudaMemcpy(d_w.p, h_w.data(), d_w.bytes, cudaMemcpyHostToDevice));
+
+    DeviceBuffer d_ws(moe_decode_workspace_bytes());
+    d_ws.fill(0);
+    MoeDecodeWorkspace ws = make_moe_decode_workspace(d_ws.p);
+    DeviceBuffer d_ref_idx(8 * kTopK * sizeof(int32_t));
+    DeviceBuffer d_ref_wts(8 * kTopK * sizeof(float));
+    DeviceBuffer d_ref_log(8 * kRld * sizeof(float));
+    DeviceBuffer d_got_log(8 * kRld * sizeof(float));
+
+    for (int M : {1, 4, 8}) {
+        std::vector<__nv_bfloat16> h_x(std::size_t(M) * kH);
+        for (auto& v : h_x) v = __float2bfloat16(dist(rng));
+        DeviceBuffer d_x(h_x.size() * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+
+        Bf16Weight rw{static_cast<const __nv_bfloat16*>(d_w.p), kRld, kH};
+        linear_bf16(static_cast<const __nv_bfloat16*>(d_x.p), M, rw,
+                    linear_store_f32(static_cast<float*>(d_ref_log.p)), nullptr, nullptr, 0, nullptr);
+        moe_route_decode(static_cast<const float*>(d_ref_log.p), kRld, M,
+                         static_cast<int32_t*>(d_ref_idx.p), static_cast<float*>(d_ref_wts.p), nullptr);
+
+        // Run twice back-to-back to verify atomic counter auto-reset.
+        for (int rep = 0; rep < 2; ++rep) {
+            moe_router_route_decode(static_cast<const __nv_bfloat16*>(d_x.p),
+                                    static_cast<const __nv_bfloat16*>(d_w.p), M,
+                                    static_cast<float*>(d_got_log.p), ws.idx, ws.wts, ws.route_done,
+                                    nullptr);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<int32_t> r_idx(M * kTopK), g_idx(M * kTopK);
+        std::vector<float> r_wts(M * kTopK), g_wts(M * kTopK);
+        std::vector<float> r_log(M * kRld), g_log(M * kRld);
+        CUDA_CHECK(cudaMemcpy(r_idx.data(), d_ref_idx.p, r_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_idx.data(), ws.idx, g_idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(r_wts.data(), d_ref_wts.p, r_wts.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_wts.data(), ws.wts, g_wts.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(r_log.data(), d_ref_log.p, r_log.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(g_log.data(), d_got_log.p, g_log.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        require(r_idx == g_idx, "moe_router_route_decode top-8 idx mismatch");
+        float max_werr = 0.0f, max_lerr = 0.0f;
+        for (std::size_t i = 0; i < r_wts.size(); ++i)
+            max_werr = std::max(max_werr, std::fabs(r_wts[i] - g_wts[i]));
+        for (std::size_t i = 0; i < r_log.size(); ++i)
+            max_lerr = std::max(max_lerr, std::fabs(r_log[i] - g_log[i]));
+        std::cout << "  moe_router_route_decode M=" << M << " max_lerr=" << max_lerr
+                  << " max_werr=" << max_werr << "\n";
+        require(max_lerr < 1e-4f && max_werr < 1e-5f, "moe_router_route_decode numeric mismatch");
+    }
+}
+#endif
+
 }  // namespace
 
 int main() {
     std::cout << "[test_nvfp4_moe]\n";
     test_nvfp4_moe_decode_and_prefill();
+#if defined(QWENGINE_SYCL)
+    test_moe_router_route_fused();
+#endif
     test_quantizers();
     std::cout << "PASS\n";
     return 0;

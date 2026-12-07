@@ -36,31 +36,198 @@ void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("moe: ") + what);
 }
 
-inline std::uint32_t ordered_score_bits(float value) {
-    if (value == 0.0f) value = 0.0f;
-    const std::uint32_t bits = sycl::bit_cast<std::uint32_t>(value);
-    return (bits & 0x80000000u) != 0 ? ~bits : (bits ^ 0x80000000u);
+inline int sg16_min_i32(sycl::sub_group sg, int v) noexcept {
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        v = sycl::min(v, sycl::permute_group_by_xor(sg, v, off));
+    }
+    return v;
 }
 
-inline std::uint64_t moe_order_key(float value, std::int32_t id) {
-    return (static_cast<std::uint64_t>(ordered_score_bits(value)) << 32) |
-           static_cast<std::uint32_t>(0xffffffffu - static_cast<std::uint32_t>(id));
-}
+// Fast 32-bit XOR-shuffle top-8 routing (zero uint64_t ops, bit-exact to original moe_route_decode).
+inline void route_one_token_fast32(sycl::sub_group sg, int lane, const float* row, int t,
+                                   std::int32_t* idx, float* wts) noexcept {
+    float v[16];
+    float vmax = -std::numeric_limits<float>::infinity();
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        v[i] = row[lane + i * 16];
+        vmax = sycl::fmax(vmax, v[i]);
+    }
+    vmax = sg16_max(sg, vmax);
 
-inline float moe_key_score(std::uint64_t key) {
-    const std::uint32_t ord = static_cast<std::uint32_t>(key >> 32);
-    const std::uint32_t bits = (ord & 0x80000000u) != 0 ? (ord ^ 0x80000000u) : ~ord;
-    return sycl::bit_cast<float>(bits);
-}
+    float p[16];
+    float psum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        p[i] = sycl::exp(v[i] - vmax);
+        psum += p[i];
+    }
+    psum = sg16_sum(sg, psum);
+    const float inv_sum = 1.0f / psum;
 
-inline std::int32_t moe_key_id(std::uint64_t key) {
-    return static_cast<std::int32_t>(0xffffffffu - static_cast<std::uint32_t>(key));
+    float my_val = -std::numeric_limits<float>::infinity();
+    int my_id    = 999;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float prob = p[i] * inv_sum;
+        p[i]             = prob;
+        if (prob > my_val) {
+            my_val = prob;
+            my_id  = lane + i * 16;
+        }
+    }
+
+    int sel_e[kTopK];
+    float sel_w[kTopK];
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+        const float win_val = sg16_max(sg, my_val);
+        const int win_id    = sg16_min_i32(sg, (my_val == win_val) ? my_id : 999);
+        sel_e[k]            = win_id;
+        sel_w[k]            = win_val;
+        if (my_id == win_id) {
+            float nxt_val = -std::numeric_limits<float>::infinity();
+            int nxt_id    = 999;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int eid = lane + i * 16;
+                if (eid == win_id) {
+                    p[i] = -std::numeric_limits<float>::infinity();
+                } else if (p[i] > nxt_val) {
+                    nxt_val = p[i];
+                    nxt_id  = eid;
+                }
+            }
+            my_val = nxt_val;
+            my_id  = nxt_id;
+        }
+    }
+
+    if (lane == 0) {
+        float wsum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) wsum += sel_w[k];
+        const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) {
+            idx[static_cast<std::size_t>(t) * kTopK + k] = sel_e[k];
+            wts[static_cast<std::size_t>(t) * kTopK + k] = sel_w[k] * inv_w;
+        }
+    }
 }
 
 // Fast branchless BF16x2 (packed in uint32_t) -> 2 FP32 values.
 inline void bf16x2_u32_to_f32(std::uint32_t u, float& f0, float& f1) noexcept {
     f0 = sycl::bit_cast<float>(u << 16);
     f1 = sycl::bit_cast<float>(u & 0xFFFF0000u);
+}
+
+// Fused BF16 router GEMV ([257, 2048]) + last-WG 32-bit parallel softmax/top-8 routing.
+// Uses KSplit=8, RowsPerWg=4 (65 WGs x 512 threads = 32 SG16s/WG) for bit-exact FP32 reduction
+// order vs linear_bf16 (ks8_r1). The last finishing WG auto-resets `done_counter` to 0 and routes
+// all M <= 8 tokens in parallel across SG 0..M-1.
+template <int TM>
+void launch_moe_router_route_decode(sycl::queue& q, const __nv_bfloat16* x,
+                                    const __nv_bfloat16* router_w, float* router_logits,
+                                    std::int32_t* idx, float* wts, std::uint32_t* done_counter) {
+    constexpr int kRld       = dims::kRouterRows;  // 257
+    constexpr int kKSplit    = 8;
+    constexpr int kRowsPerWg = 4;
+    constexpr int kSgsPerWg  = kRowsPerWg * kKSplit;  // 32
+    constexpr int kWgSize    = kSgsPerWg * 16;        // 512
+    constexpr int kWgs       = (kRld + kRowsPerWg - 1) / kRowsPerWg;  // 65
+    constexpr int kStepK     = kKSplit * 128;         // 1024
+
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(kRowsPerWg * kKSplit * TM, cgh);
+        sycl::local_accessor<int, 1> is_last(1, cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(static_cast<std::size_t>(kWgs) * kWgSize, kWgSize),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg             = it.get_sub_group();
+                const int lane      = static_cast<int>(sg.get_local_linear_id());
+                const int sg_id     = static_cast<int>(sg.get_group_linear_id());
+                const int local_row = sg_id / kKSplit;
+                const int ks        = sg_id - local_row * kKSplit;
+                const int row =
+                    static_cast<int>(it.get_group_linear_id()) * kRowsPerWg + local_row;
+
+                float acc[TM];
+#pragma unroll
+                for (int t = 0; t < TM; ++t) acc[t] = 0.0f;
+
+                if (row < kRld) {
+                    const __nv_bfloat16* wr = router_w + static_cast<std::size_t>(row) * kH;
+                    for (int c = ks * 128 + lane * 8; c < kH; c += kStepK) {
+                        const auto wb = *reinterpret_cast<const sycl::uint4*>(wr + c);
+                        float wf[8];
+                        bf16x2_u32_to_f32(wb.x(), wf[0], wf[1]);
+                        bf16x2_u32_to_f32(wb.y(), wf[2], wf[3]);
+                        bf16x2_u32_to_f32(wb.z(), wf[4], wf[5]);
+                        bf16x2_u32_to_f32(wb.w(), wf[6], wf[7]);
+#pragma unroll
+                        for (int t = 0; t < TM; ++t) {
+                            const auto xv = *reinterpret_cast<const sycl::uint4*>(
+                                x + static_cast<std::size_t>(t) * kH + c);
+                            float x0, x1, x2, x3, x4, x5, x6, x7;
+                            bf16x2_u32_to_f32(xv.x(), x0, x1);
+                            bf16x2_u32_to_f32(xv.y(), x2, x3);
+                            bf16x2_u32_to_f32(xv.z(), x4, x5);
+                            bf16x2_u32_to_f32(xv.w(), x6, x7);
+                            acc[t] = sycl::fma(wf[0], x0, acc[t]);
+                            acc[t] = sycl::fma(wf[1], x1, acc[t]);
+                            acc[t] = sycl::fma(wf[2], x2, acc[t]);
+                            acc[t] = sycl::fma(wf[3], x3, acc[t]);
+                            acc[t] = sycl::fma(wf[4], x4, acc[t]);
+                            acc[t] = sycl::fma(wf[5], x5, acc[t]);
+                            acc[t] = sycl::fma(wf[6], x6, acc[t]);
+                            acc[t] = sycl::fma(wf[7], x7, acc[t]);
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < TM; ++t) acc[t] = sg16_sum(sg, acc[t]);
+                    if (lane == 0) {
+                        const int base = (local_row * kKSplit + ks) * TM;
+#pragma unroll
+                        for (int t = 0; t < TM; ++t) smem[base + t] = acc[t];
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (row < kRld && ks == 0 && lane == 0) {
+#pragma unroll
+                    for (int t = 0; t < TM; ++t) {
+                        float s = 0.0f;
+#pragma unroll
+                        for (int kp = 0; kp < kKSplit; ++kp) {
+                            s += smem[(local_row * kKSplit + kp) * TM + t];
+                        }
+                        router_logits[static_cast<std::size_t>(t) * kRld + row] = s;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (it.get_local_linear_id() == 0) {
+                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+                    sycl::atomic_ref<std::uint32_t, sycl::memory_order::acq_rel,
+                                     sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>
+                        ref(*done_counter);
+                    const std::uint32_t prev = ref.fetch_add(1u);
+                    const int last           = (prev == static_cast<std::uint32_t>(kWgs - 1)) ? 1 : 0;
+                    if (last) ref.store(0u, sycl::memory_order::relaxed);
+                    is_last[0] = last;
+                }
+                sycl::group_barrier(it.get_group());
+                if (is_last[0]) {
+                    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+                    if (sg_id < TM) {
+                        route_one_token_fast32(
+                            sg, lane, router_logits + static_cast<std::size_t>(sg_id) * kRld,
+                            sg_id, idx, wts);
+                    }
+                }
+            });
+    });
 }
 
 // Compute the 64-bit slot bitmask matching expert `e` across `n_slots` (<= 64) using 1 SG16 bit_or reduce.
@@ -937,6 +1104,7 @@ std::size_t moe_decode_workspace_bytes() {
     off = align_up<256>(off + sizeof(std::int32_t) * kMaxM * kTopK);
     off = align_up<256>(off + sizeof(float) * kMaxM * kTopK);
     off = align_up<256>(off + sizeof(__nv_bfloat16) * kMaxM * kTopK * kI);
+    off = align_up<256>(off + sizeof(std::uint32_t));
     return off;
 }
 
@@ -949,6 +1117,8 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base) {
     ws.wts = reinterpret_cast<float*>(p + off);
     off = align_up<256>(off + sizeof(float) * kMaxM * kTopK);
     ws.act = reinterpret_cast<__nv_bfloat16*>(p + off);
+    off = align_up<256>(off + sizeof(__nv_bfloat16) * kMaxM * kTopK * kI);
+    ws.route_done = reinterpret_cast<std::uint32_t*>(p + off);
     return ws;
 }
 
@@ -960,75 +1130,34 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
 
     auto& q = sycl_rt::queue(stream);
     q.parallel_for(
-        sycl::nd_range<1>(static_cast<std::size_t>(M) * 16, 16),
+        sycl::nd_range<1>(static_cast<std::size_t>(M) * 16, static_cast<std::size_t>(M) * 16),
         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-            const int t = static_cast<int>(item.get_group_linear_id());
             auto sg = item.get_sub_group();
+            const int t = static_cast<int>(sg.get_group_linear_id());
             const int lane = static_cast<int>(sg.get_local_linear_id());
             const float* row = router_logits + static_cast<std::int64_t>(t) * router_ld;
-
-            float v[16];
-            float vmax = -std::numeric_limits<float>::infinity();
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                v[i] = row[lane + i * 16];
-                vmax = sycl::fmax(vmax, v[i]);
-            }
-            vmax = sg16_max(sg, vmax);
-
-            float p[16];
-            float psum = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                p[i] = sycl::exp(v[i] - vmax);
-                psum += p[i];
-            }
-            psum = sg16_sum(sg, psum);
-            const float inv_sum = 1.0f / psum;
-
-            std::uint64_t keys[16];
-            std::uint64_t my_best = 0ull;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                const std::uint64_t key = moe_order_key(p[i] * inv_sum, lane + i * 16);
-                keys[i] = key;
-                if (key > my_best) my_best = key;
-            }
-
-            int sel_e[kTopK];
-            float sel_w[kTopK];
-#pragma unroll
-            for (int k = 0; k < kTopK; ++k) {
-                const std::uint64_t win =
-                    sycl::reduce_over_group(sg, my_best, sycl::maximum<std::uint64_t>{});
-                sel_e[k] = moe_key_id(win);
-                sel_w[k] = moe_key_score(win);
-                if (my_best == win) {
-                    std::uint64_t next = 0ull;
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        if (keys[i] == win) {
-                            keys[i] = 0ull;
-                        } else if (keys[i] > next) {
-                            next = keys[i];
-                        }
-                    }
-                    my_best = next;
-                }
-            }
-
-            if (lane == 0) {
-                float wsum = 0.0f;
-#pragma unroll
-                for (int k = 0; k < kTopK; ++k) wsum += sel_w[k];
-                const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
-#pragma unroll
-                for (int k = 0; k < kTopK; ++k) {
-                    idx[t * kTopK + k] = sel_e[k];
-                    wts[t * kTopK + k] = sel_w[k] * inv_w;
-                }
-            }
+            route_one_token_fast32(sg, lane, row, t, idx, wts);
         });
+}
+
+void moe_router_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* router_w, std::int32_t M,
+                             float* router_logits, std::int32_t* idx, float* wts,
+                             std::uint32_t* done_counter, cudaStream_t stream) {
+    require(M >= 1 && M <= kMaxM, "moe_router_route_decode: M must be in 1..8");
+    require(x && router_w && router_logits && idx && wts && done_counter,
+            "moe_router_route_decode: null pointer");
+    auto& q = sycl_rt::queue(stream);
+    switch (M) {
+    case 1: launch_moe_router_route_decode<1>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    case 2: launch_moe_router_route_decode<2>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    case 3: launch_moe_router_route_decode<3>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    case 4: launch_moe_router_route_decode<4>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    case 5: launch_moe_router_route_decode<5>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    case 6: launch_moe_router_route_decode<6>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    case 7: launch_moe_router_route_decode<7>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    case 8: launch_moe_router_route_decode<8>(q, x, router_w, router_logits, idx, wts, done_counter); return;
+    default: return;
+    }
 }
 
 void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
@@ -1192,71 +1321,14 @@ void moe_prefill(const __nv_bfloat16* x, const float* router_logits, std::int32_
             const int lane = static_cast<int>(sg.get_local_linear_id());
             const float* row = router_logits + static_cast<std::int64_t>(t) * router_ld;
 
-            float v[16];
-            float vmax = -std::numeric_limits<float>::infinity();
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                v[i] = row[lane + i * 16];
-                vmax = sycl::fmax(vmax, v[i]);
-            }
-            vmax = sg16_max(sg, vmax);
-
-            float p[16];
-            float psum = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                p[i] = sycl::exp(v[i] - vmax);
-                psum += p[i];
-            }
-            psum = sg16_sum(sg, psum);
-            const float inv_sum = 1.0f / psum;
-
-            std::uint64_t keys[16];
-            std::uint64_t my_best = 0ull;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                const std::uint64_t key = moe_order_key(p[i] * inv_sum, lane + i * 16);
-                keys[i] = key;
-                if (key > my_best) my_best = key;
-            }
-
-            int sel_e[kTopK];
-            float sel_w[kTopK];
-#pragma unroll
-            for (int k = 0; k < kTopK; ++k) {
-                const std::uint64_t win =
-                    sycl::reduce_over_group(sg, my_best, sycl::maximum<std::uint64_t>{});
-                sel_e[k] = moe_key_id(win);
-                sel_w[k] = moe_key_score(win);
-                if (my_best == win) {
-                    std::uint64_t next = 0ull;
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        if (keys[i] == win) {
-                            keys[i] = 0ull;
-                        } else if (keys[i] > next) {
-                            next = keys[i];
-                        }
-                    }
-                    my_best = next;
-                }
-            }
-
-            if (lane == 0) {
-                float wsum = 0.0f;
-#pragma unroll
-                for (int k = 0; k < kTopK; ++k) wsum += sel_w[k];
-                const float inv_w = wsum > 0.0f ? (1.0f / wsum) : 0.0f;
-#pragma unroll
-                for (int k = 0; k < kTopK; ++k) {
-                    ws.idx[static_cast<std::size_t>(t) * kTopK + k] = sel_e[k];
-                    ws.wts[static_cast<std::size_t>(t) * kTopK + k] = sel_w[k] * inv_w;
-                    sycl::atomic_ref<std::int32_t, sycl::memory_order::relaxed,
-                                     sycl::memory_scope::device,
-                                     sycl::access::address_space::global_space>
-                        cref(ws.counts[sel_e[k]]);
-                    cref.fetch_add(1);
-                }
+            route_one_token_fast32(sg, lane, row, t, ws.idx, ws.wts);
+            if (lane < kTopK) {
+                const std::int32_t e = ws.idx[static_cast<std::size_t>(t) * kTopK + lane];
+                sycl::atomic_ref<std::int32_t, sycl::memory_order::relaxed,
+                                 sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>
+                    cref(ws.counts[e]);
+                cref.fetch_add(1);
             }
         });
 
