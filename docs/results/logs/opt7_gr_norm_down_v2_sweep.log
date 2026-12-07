@@ -1,0 +1,23 @@
+=== T=1 (warm clocks, cold GDDR6 32 MB) ===
+  T=1 baseline_unfused      :  16.39 us/call (1311.2 us x80, 135.8 GB/s) rel=0.00e+00
+  T=1 slm_sg4(64w)          :  45.57 us/call (3645.8 us x80,  48.8 GB/s) rel=0.00e+00
+  T=1 slm_sg8(32w)          :  35.00 us/call (2800.2 us x80,  63.6 GB/s) rel=0.00e+00
+  T=1 slm_sg16(16w)         :  31.71 us/call (2536.4 us x80,  70.2 GB/s) rel=0.00e+00
+  T=1 slm_r4_ks2(64w)       :  18.79 us/call (1503.3 us x80, 118.4 GB/s) rel=0.00e+00
+  T=1 slm_r4_ks4(64w)       :  12.68 us/call (1014.5 us x80, 175.4 GB/s) rel=0.00e+00
+  T=1 slm_r2_ks4(128w)      :  15.06 us/call (1204.4 us x80, 147.8 GB/s) rel=0.00e+00
+=== T=2 (warm clocks, cold GDDR6 32 MB) ===
+  T=2 baseline_unfused      :  17.94 us/call (1434.8 us x80, 124.1 GB/s) rel=0.00e+00
+  T=2 slm_sg4(64w)          :  77.62 us/call (6209.8 us x80,  28.7 GB/s) rel=0.00e+00
+  T=2 slm_sg8(32w)          :  28.69 us/call (2295.2 us x80,  77.6 GB/s) rel=0.00e+00
+  T=2 slm_sg16(16w)         :  23.34 us/call (1867.2 us x80,  95.3 GB/s) rel=0.00e+00
+=== T=3 (warm clocks, cold GDDR6 32 MB) ===
+  T=3 baseline_unfused      :  11.14 us/call ( 891.3 us x80, 199.7 GB/s) rel=0.00e+00
+  T=3 slm_sg4(64w)          :  90.32 us/call (7225.7 us x80,  24.6 GB/s) rel=0.00e+00
+  T=3 slm_sg8(32w)          :  32.43 us/call (2594.0 us x80,  68.6 GB/s) rel=0.00e+00
+  T=3 slm_sg16(16w)         :  27.12 us/call (2170.0 us x80,  82.0 GB/s) rel=0.00e+00
+=== T=4 (warm clocks, cold GDDR6 32 MB) ===
+  T=4 baseline_unfused      :  11.73 us/call ( 938.1 us x80, 189.7 GB/s) rel=0.00e+00
+  T=4 slm_sg4(64w)          : 104.04 us/call (8323.4 us x80,  21.4 GB/s) rel=0.00e+00
+  T=4 slm_sg8(32w)          :  36.20 us/call (2895.9 us x80,  61.5 GB/s) rel=0.00e+00
+  T=4 slm_sg16(16w)         :  30.99 us/call (2479.0 us x80,  71.8 GB/s) rel=0.00e+00

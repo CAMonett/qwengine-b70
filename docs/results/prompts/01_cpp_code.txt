@@ -1,0 +1,1 @@
+Write a complete, self-contained C++20 implementation of a thread-safe LRU cache with TTL expiration, statistics tracking (hits, misses, evictions, expirations), custom allocator/hasher support, and a comprehensive unit test suite in main(). Do not skip any methods or use placeholders; output full compilable code.

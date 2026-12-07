@@ -1,0 +1,6 @@
+Loaded HF Qwen4MoeForCausalLM CPU reference (891 dense tensors) in 0.9s
+HF ref p0_gdn: 8 tokens in 112.9s -> [2, 469, 639, 24167, 6738, 5972, 13, 23325]
+HF ref p1_code: 8 tokens in 139.0s -> [2, 380, 92007, 8771, 50915, 12734, 36654, 303]
+HF ref p2_fact: 8 tokens in 106.6s -> [332, 760, 6511, 314, 9338, 369, 11751, 159029]
+HF ref p3_math: 8 tokens in 113.5s -> [16, 22, 23985, 220, 17, 18, 25, 271]
+Saved $AGY_SESSION_PATH/scratch/item4/hf_ref_results.json

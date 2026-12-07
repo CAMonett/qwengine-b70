@@ -1,0 +1,8 @@
+CUDA-graph T=1 decode: 8822.19 us/step (113.35 tok/s)
+CUDA-graph T=2 verify+DFlash2: 10181.54 us/step (98.22 steps/s)
+CUDA-graph T=3 verify+DFlash2: 11539.25 us/step (86.66 steps/s)
+CUDA-graph T=4 verify+DFlash2: 11956.99 us/step (83.63 steps/s)
+CUDA-graph T=5 verify+DFlash2: 12888.23 us/step (77.59 steps/s)
+CUDA-graph T=6 verify+DFlash2: 13479.13 us/step (74.19 steps/s)
+CUDA-graph T=7 verify+DFlash2: 14270.63 us/step (70.07 steps/s)
+CUDA-graph T=8 verify+DFlash2: 14928.97 us/step (66.98 steps/s)

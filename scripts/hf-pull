@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Generic Hugging Face pull tool (models, datasets, spaces, or individual files).
+
+Works with any Hugging Face repo ID or URL. Automatically selects a local Python
+environment that has `huggingface_hub` installed (preferring $HF_PULL_PYTHON,
+active Python/venv, or local venvs under $HOME).
+
+Examples:
+  hf-pull owner/repo
+  hf-pull https://huggingface.co/owner/repo
+  hf-pull owner/repo /custom/dest/dir
+  hf-pull satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated --qwengine
+  hf-pull RadixArk/Qwen4-35B-A3B-NVFP4 --qwengine
+  hf-pull RadixArk/Qwen4-35B-A3B-Dflash2 --qwengine
+  hf-pull owner/some-gguf-repo --list
+  hf-pull owner/some-gguf-repo --include '*Q4_K_M*.gguf'
+  hf-pull https://huggingface.co/owner/repo/blob/main/model.gguf
+  hf-pull --repo-type dataset owner/my-dataset
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+def _venv_has_hf_hub(py_path: Path) -> bool:
+    """Fast filesystem check for huggingface_hub in a venv before re-execing."""
+    venv_root = py_path.parent.parent
+    lib_dir = venv_root / "lib"
+    if not lib_dir.is_dir():
+        return False
+    for site in lib_dir.glob("python*/site-packages/huggingface_hub"):
+        if site.is_dir():
+            return True
+    return False
+
+
+def _discover_candidate_pythons() -> list[Path]:
+    candidates: list[Path] = []
+
+    explicit = os.environ.get("HF_PULL_PYTHON", "").strip()
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+
+    for env_var in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            candidates.append(Path(val) / "bin" / "python")
+
+    extra_search = os.environ.get("HF_PULL_VENV_SEARCH", "").strip()
+    if extra_search:
+        for entry in extra_search.split(os.pathsep):
+            if entry:
+                p = Path(entry).expanduser()
+                candidates.append(p / "bin" / "python" if p.is_dir() else p)
+
+    home = Path.home()
+    repo_tools = Path(__file__).resolve().parents[1] / ".tools" / "venv" / "bin" / "python"
+    candidates.append(repo_tools)
+    for rel in (".venv/bin/python", "venv/bin/python"):
+        candidates.append(home / rel)
+
+    for pattern in ("*/.venv/bin/python", "*/venv/bin/python"):
+        candidates.extend(sorted(home.glob(pattern)))
+
+    return candidates
+
+
+def ensure_huggingface_hub() -> None:
+    """Re-exec under a Python interpreter that has huggingface_hub if needed."""
+    try:
+        import huggingface_hub  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    if os.environ.get("_HF_PULL_REEXEC") == "1":
+        sys.exit(
+            "hf-pull: huggingface_hub is not installed in the selected Python.\n"
+            "Set HF_PULL_PYTHON=/path/to/python or install huggingface_hub (`pip install huggingface_hub hf_xet`)."
+        )
+
+    current = os.path.realpath(sys.executable)
+    explicit = os.environ.get("HF_PULL_PYTHON", "").strip()
+    seen: set[str] = {current}
+
+    for cand in _discover_candidate_pythons():
+        if not cand.is_file() or not os.access(cand, os.X_OK):
+            continue
+        real = os.path.realpath(str(cand))
+        if real in seen:
+            continue
+        seen.add(real)
+        if (not explicit or os.path.realpath(str(Path(explicit).expanduser())) != real) and not _venv_has_hf_hub(cand):
+            continue
+        env = os.environ.copy()
+        env["_HF_PULL_REEXEC"] = "1"
+        os.execve(str(cand), [str(cand), *sys.argv], env)
+
+    sys.exit(
+        "hf-pull: could not find a Python environment with huggingface_hub.\n"
+        "Install it (`pip install huggingface_hub hf_xet`) or set HF_PULL_PYTHON=/path/to/python."
+    )
+
+
+def _read_config_value(key: str) -> str | None:
+    """Read a simple KEY=VALUE entry from the qwengine-b70 env file if present."""
+    cfg_path = Path(
+        os.environ.get("QWENGINE_CONFIG")
+        or Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "qwengine-b70" / "env"
+    ).expanduser()
+    if not cfg_path.is_file():
+        return None
+    pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}=(.+?)\s*$")
+    for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        m = pat.match(line)
+        if m:
+            val = m.group(1).strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            return os.path.expandvars(os.path.expanduser(val))
+    return None
+
+
+def human_bytes(n: int | None) -> str:
+    if n is None:
+        return "?"
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    val = float(n)
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            return f"{val:.2f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def parse_target(raw: str) -> tuple[str, str | None, str | None, str | None]:
+    """Parse a repo_id or HF URL into (repo_id, repo_type, revision, file_path)."""
+    s = raw.strip()
+    if s.startswith("http://") or s.startswith("https://"):
+        parsed = urlparse(s)
+        parts = [p for p in parsed.path.split("/") if p]
+        repo_type: str | None = None
+        if parts and parts[0] in ("datasets", "spaces"):
+            repo_type = parts[0].rstrip("s")
+            parts = parts[1:]
+        elif parts and parts[0] == "models":
+            repo_type = "model"
+            parts = parts[1:]
+
+        if len(parts) < 2:
+            raise ValueError(f"Could not extract owner/repo from URL: {raw}")
+
+        repo_id = f"{parts[0]}/{parts[1]}"
+        revision: str | None = None
+        file_path: str | None = None
+
+        if len(parts) >= 4 and parts[2] in ("blob", "resolve", "raw"):
+            revision = parts[3]
+            file_path = "/".join(parts[4:]) if len(parts) > 4 else None
+        elif len(parts) >= 4 and parts[2] == "tree":
+            revision = parts[3]
+            if len(parts) > 4:
+                file_path = "/".join(parts[4:]).rstrip("/") + "/**"
+
+        return repo_id, repo_type, revision, file_path
+
+    revision = None
+    if "@" in s:
+        s, revision = s.rsplit("@", 1)
+    s = s.strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", s):
+        raise ValueError(f"Invalid repo ID (expected owner/repo or Hugging Face URL): {raw}")
+    return s, None, revision, None
+
+
+def default_dest(repo_id: str, repo_type: str, into: str | None, qwengine: bool, name: str | None) -> Path:
+    repo_name = repo_id.split("/", 1)[1]
+    if qwengine:
+        root = (
+            os.environ.get("QWENGINE_MODELS_ROOT")
+            or _read_config_value("QWENGINE_MODELS_ROOT")
+            or str(Path.home() / "models" / "qwengine")
+        )
+        parent = Path(root).expanduser()
+        folder = name or repo_name.lower()
+        return parent / folder
+
+    if into:
+        parent = Path(into).expanduser()
+    elif os.environ.get("HF_PULL_DIR"):
+        parent = Path(os.environ["HF_PULL_DIR"]).expanduser()
+    else:
+        sub = "datasets" if repo_type == "dataset" else ("spaces" if repo_type == "space" else "models")
+        parent = Path.home() / "models" / sub
+
+    folder = name or repo_name
+    return parent / folder
+
+
+def matches_patterns(path: str, allow: list[str] | None, ignore: list[str] | None) -> bool:
+    if allow:
+        if not any(fnmatch.fnmatch(path, pat) for pat in allow):
+            return False
+    if ignore:
+        if any(fnmatch.fnmatch(path, pat) for pat in ignore):
+            return False
+    return True
+
+
+def list_repo_files_with_sizes(api, repo_id: str, repo_type: str, revision: str | None, token: str | None):
+    info = api.repo_info(
+        repo_id=repo_id,
+        repo_type=repo_type,
+        revision=revision,
+        token=token,
+        files_metadata=True,
+    )
+    entries = []
+    for sib in info.siblings or []:
+        size = getattr(sib, "size", None)
+        if size is None and getattr(sib, "lfs", None):
+            lfs = sib.lfs
+            size = lfs.get("size") if isinstance(lfs, dict) else getattr(lfs, "size", None)
+        entries.append((sib.rfilename, size))
+    return info.sha, entries
+
+
+def verify_download(dest: Path, expected_files: list[tuple[str, int | None]], full_repo: bool) -> list[str]:
+    problems: list[str] = []
+    for rel, expected_size in expected_files:
+        p = dest / rel
+        if not p.is_file():
+            problems.append(f"missing: {rel}")
+            continue
+        actual_size = p.stat().st_size
+        if expected_size is not None and actual_size != expected_size:
+            problems.append(f"size mismatch for {rel}: got {actual_size}, expected {expected_size}")
+
+    index_file = dest / "model.safetensors.index.json"
+    if full_repo and index_file.is_file():
+        try:
+            idx = json.loads(index_file.read_text(encoding="utf-8"))
+            shards = sorted(set(idx.get("weight_map", {}).values()))
+            for shard in shards:
+                if not (dest / shard).is_file():
+                    problems.append(f"missing safetensors shard listed in index: {shard}")
+        except Exception as exc:
+            problems.append(f"could not parse model.safetensors.index.json: {exc}")
+
+    return problems
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hf-pull",
+        description="Pull any model, dataset, space, or file from Hugging Face into a local directory.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Environment / config directives:\n"
+            "  HF_TOKEN              Hugging Face access token for gated/private repos\n"
+            "  HF_PULL_DIR           Default parent directory (default: ~/models/<models|datasets|spaces>)\n"
+            "  QWENGINE_MODELS_ROOT  Target parent for --qwengine (default: ~/models/qwengine)\n"
+            "  HF_PULL_PYTHON        Python interpreter with huggingface_hub installed\n"
+            "  HF_PULL_VENV_SEARCH   Colon-separated extra venv paths to check for huggingface_hub\n"
+        ),
+    )
+    p.add_argument("target", help="HF repo ID (owner/repo or owner/repo@rev) or full huggingface.co URL")
+    p.add_argument("dest", nargs="?", help="Destination directory (optional; overrides --into/--qwengine/--name)")
+    p.add_argument("-o", "--out", dest="out_dir", help="Destination directory (same as positional dest)")
+    p.add_argument("--into", help="Parent directory under which <repo-name> is created")
+    p.add_argument("--name", help="Override target folder name under parent directory")
+    p.add_argument(
+        "--qwengine",
+        action="store_true",
+        help="Place into $QWENGINE_MODELS_ROOT/<lowercase-repo-name> (default: ~/models/qwengine/...)",
+    )
+    p.add_argument(
+        "--repo-type",
+        choices=("model", "dataset", "space"),
+        default=None,
+        help="Hugging Face repo type (default: auto from URL, else model)",
+    )
+    p.add_argument("-r", "--revision", default=None, help="Branch, tag, or commit hash (default: repo default)")
+    p.add_argument(
+        "-f",
+        "--file",
+        dest="files",
+        action="append",
+        default=[],
+        help="Specific file path(s) in repo to download (repeatable)",
+    )
+    p.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        help="Glob pattern(s) of files to include, e.g. '*.gguf' (repeatable)",
+    )
+    p.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Glob pattern(s) of files to exclude (repeatable)",
+    )
+    p.add_argument("--token", default=None, help="HF access token (else HF_TOKEN or cached login)")
+    p.add_argument("--workers", type=int, default=8, help="Concurrent download workers (default: 8)")
+    p.add_argument("--list", action="store_true", help="List matching files and sizes without downloading")
+    p.add_argument("--dry-run", action="store_true", help="Show plan, total size, and free disk space without downloading")
+    p.add_argument("--force", action="store_true", help="Re-download files even if already present")
+    p.add_argument("--no-verify", action="store_true", help="Skip post-download size and shard verification")
+    return p
+
+
+def main() -> int:
+    ensure_huggingface_hub()
+
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download  # type: ignore
+
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        repo_id, url_type, url_rev, url_file = parse_target(args.target)
+    except ValueError as exc:
+        print(f"hf-pull: {exc}", file=sys.stderr)
+        return 2
+
+    repo_type = args.repo_type or url_type or "model"
+    revision = args.revision or url_rev
+    token = args.token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+
+    explicit_files = list(args.files)
+    include_patterns = list(args.include)
+    ignore_patterns = list(args.exclude)
+
+    if url_file:
+        if url_file.endswith("/**"):
+            include_patterns.append(url_file)
+        else:
+            explicit_files.append(url_file)
+
+    if args.dest and args.out_dir:
+        print("hf-pull: specify either positional dest or --out, not both", file=sys.stderr)
+        return 2
+
+    if args.dest or args.out_dir:
+        dest = Path(args.dest or args.out_dir).expanduser().resolve()
+    else:
+        dest = default_dest(repo_id, repo_type, args.into, args.qwengine, args.name).resolve()
+
+    api = HfApi(token=token)
+    try:
+        commit_sha, all_entries = list_repo_files_with_sizes(api, repo_id, repo_type, revision, token)
+    except Exception as exc:
+        print(f"hf-pull: failed to query {repo_type} '{repo_id}': {exc}", file=sys.stderr)
+        return 1
+
+    if explicit_files:
+        file_map = dict(all_entries)
+        missing_requested = [f for f in explicit_files if f not in file_map]
+        if missing_requested:
+            print(
+                f"hf-pull: requested file(s) not found in {repo_id}: {', '.join(missing_requested)}",
+                file=sys.stderr,
+            )
+            return 1
+        selected = [(f, file_map[f]) for f in explicit_files]
+    else:
+        selected = [
+            (rel, sz)
+            for rel, sz in all_entries
+            if matches_patterns(rel, include_patterns or None, ignore_patterns or None)
+        ]
+
+    total_bytes = sum(sz for _, sz in selected if sz is not None)
+
+    remaining_bytes = 0
+    for rel, sz in selected:
+        if sz is None:
+            continue
+        p = dest / rel
+        if args.force or not p.is_file() or p.stat().st_size != sz:
+            remaining_bytes += sz
+
+    if args.list:
+        print(f"Repo:     {repo_id} ({repo_type}, commit {commit_sha[:12] if commit_sha else 'unknown'})")
+        print(f"Matched:  {len(selected)} files, {human_bytes(total_bytes)} total")
+        for rel, sz in selected:
+            print(f"  {human_bytes(sz):>10}  {rel}")
+        return 0
+
+    probe_dir = dest
+    while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = probe_dir.parent
+    free_bytes = shutil.disk_usage(probe_dir).free
+
+    print(f"Repo:      {repo_id} ({repo_type})")
+    print(f"Revision:  {revision or 'default'} (commit {commit_sha[:12] if commit_sha else 'unknown'})")
+    print(f"Dest:      {dest}")
+    print(f"Files:     {len(selected)} ({human_bytes(total_bytes)} total, {human_bytes(remaining_bytes)} to fetch)")
+    print(f"Disk free: {human_bytes(free_bytes)} on {probe_dir}")
+
+    if args.dry_run:
+        return 0
+
+    if remaining_bytes > 0 and remaining_bytes + (1 << 30) > free_bytes:
+        print(
+            f"hf-pull: insufficient disk space: need ~{human_bytes(remaining_bytes)} (+1 GiB margin), "
+            f"have {human_bytes(free_bytes)} free on {probe_dir}",
+            file=sys.stderr,
+        )
+        return 1
+
+    dest.mkdir(parents=True, exist_ok=True)
+
+    if explicit_files:
+        for rel, _ in selected:
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=rel,
+                repo_type=repo_type,
+                revision=commit_sha or revision,
+                local_dir=str(dest),
+                token=token,
+                force_download=args.force,
+            )
+    else:
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type=repo_type,
+            revision=commit_sha or revision,
+            local_dir=str(dest),
+            allow_patterns=include_patterns or None,
+            ignore_patterns=ignore_patterns or None,
+            max_workers=args.workers,
+            token=token,
+            force_download=args.force,
+        )
+
+    if not args.no_verify:
+        full_repo = not (explicit_files or include_patterns or ignore_patterns)
+        problems = verify_download(dest, selected, full_repo=full_repo)
+        if problems:
+            print("hf-pull: verification failed:", file=sys.stderr)
+            for prob in problems:
+                print(f"  - {prob}", file=sys.stderr)
+            return 1
+        print(f"Verified:  {len(selected)}/{len(selected)} files complete at {dest}")
+    else:
+        print(f"Done:      {dest}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

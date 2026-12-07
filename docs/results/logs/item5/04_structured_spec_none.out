@@ -1,0 +1,114 @@
+[2026-12-06 16:11:04.751] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.35s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:11:07.332] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.58s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:11:07.394] [info] runtime ready in 5.6 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 0.08 GiB, workspace 1.10 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off
+# Binary RPC Framing Protocol (BRFP) — Technical Specification
+
+**Version:** 1.0.0  
+**Status:** Draft  
+**Date:** 2025-01-15  
+
+---
+
+## Table of Contents
+
+1. [Overview](#1-overview)
+2. [Terminology](#2-terminology)
+3. [Protocol Architecture](#3-protocol-architecture)
+4. [Frame Format](#4-frame-format)
+5. [Frame Header Layout](#5-frame-header-layout)
+6. [Frame Types](#6-frame-types)
+7. [Stream Lifecycle & State Machine](#7-stream-lifecycle--state-machine)
+8. [Multiplexing Rules](#8-multiplexing-rules)
+9. [Flow Control & Backpressure](#9-flow-control--backpressure)
+10. [Compression Negotiation](#10-compression-negotiation)
+11. [Graceful Draining](#11-graceful-draining)
+12. [Error Codes](#12-error-codes)
+13. [Connection Lifecycle](#13-connection-lifecycle)
+14. [Example Frames (Hex-Encoded)](#14-example-frames-hex-encoded)
+15. [Security Considerations](#15-security-considerations)
+16. [IANA Considerations](#16-iana-considerations)
+
+---
+
+## 1. Overview
+
+The **Binary RPC Framing Protocol (BRFP)** is a lightweight, binary-framed protocol designed for efficient remote procedure calls over reliable, ordered byte streams (e.g., TCP, TLS, Unix domain sockets). It provides:
+
+- **Multiplexed streams**: Multiple concurrent RPCs over a single connection.
+- **Backpressure**: Per-stream and per-connection flow control using credit-based windows.
+- **Compression negotiation**: Per-connection compression algorithm selection with per-frame application.
+- **Graceful draining**: Ordered shutdown allowing in-flight requests to complete without data loss.
+
+BRFP operates at the application layer and assumes an underlying transport that guarantees reliable, in-order delivery. It does not define its own transport security; implementations should use TLS or equivalent.
+
+---
+
+## 2. Terminology
+
+| Term | Definition |
+|------|-----------|
+| **Endpoint** | One side of a BRFP connection (Client or Server). |
+| **Stream** | A logical bidirectional channel identified by a unique `stream_id`. |
+| **Frame** | The smallest unit of transmission on the wire. |
+| **Connection** | A single transport-level association between two endpoints. |
+| **Initiator** | The endpoint that opens a stream (sends HEADERS). |
+| **Responder** | The endpoint that accepts a stream (receives HEADERS). |
+| **Credit** | A unit of flow-control permission allowing transmission of one byte. |
+| **Drain** | The process of completing all in-flight streams before closing. |
+| **GOAWAY** | A frame signaling connection shutdown intent. |
+
+---
+
+## 3. Protocol Architecture
+
+```
+┌─────────────────────────────────────────────┐
+│              Application (RPC)               │
+├─────────────────────────────────────────────┤
+│         BRFP Stream Layer (mux/demux)        │
+├─────────────────────────────────────────────┤
+│         BRFP Frame Layer (encode/decode)     │
+├─────────────────────────────────────────────┤
+│    Flow Control / Compression / Drain Mgr    │
+├─────────────────────────────────────────────┤
+│          Transport (TLS over TCP)            │
+└─────────────────────────────────────────────┘
+```
+
+Each connection carries exactly one transport. Each transport carries N streams. Each stream carries one request/response exchange (or streaming RPC).
+
+---
+
+## 4. Frame Format
+
+Every BRFP frame consists of a **fixed 9-byte header** followed by an optional **payload**.
+
+```
+┌───────────────────────────────────────────────────────────┐
+│                    FRAME HEADER (9 bytes)                   │
+├──────────┬──────────┬──────────┬──────────┬───────────────┤
+│ Length   │ Type     │ Flags    │ Stream ID│ Sequence #    │
+│ (3 bytes)│ (1 byte) │ (1 byte) │ (4 bytes)│ (0–4 bytes*) │
+├──────────┴──────────┴──────────┴──────────┴───────────────┤
+│                    PAYLOAD (variable)                       │
+└───────────────────────────────────────────────────────────┘
+```
+
+\* The Sequence Number field length depends on the `SEQ_LEN` negotiated capability (default: 0 bytes; extended to 4 bytes if large sequence numbers are needed). This spec uses the default 0-byte variant in the base header; see §5.3 for the extended layout.
+
+### 4.1 Base Header (Default Layout — 9 Bytes)
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 3 bytes | Payload Length |
+| 3 | 1 byte | Frame Type |
+| 4 | 1 byte | Flags |
+| 5 | 4 bytes | Stream ID |
+
+**Total fixed header size: 9 bytes.**
+
+### 4.2 Extended Header (With Sequence Number — 13 Bytes)
+
+Used when the `EXT_SEQ` capability bit is set during handshake.
+
+| Offset | Size | Field

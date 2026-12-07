@@ -1,0 +1,158 @@
+[2026-12-06 16:09:29.782] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 3.48s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:09:32.437] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.65s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:09:33.700] [info] loaded DFlash2 (qwen4-35b-a3b-dflash2) in 1.26s: 498.9 MiB VRAM (fp8 255.2 + bf16 243.7), taps=[19,23,27,31,35], block=8, window=2048, causal=true
+[2026-12-06 16:09:33.705] [info] Draft head: 32768 draft-vocabulary rows (64.0 MiB) + 512-token per-sequence supplement
+[2026-12-06 16:09:33.777] [info] runtime ready in 8.1 s: tp 2 (gpus 0,1), per-gpu: dense 1.37 GiB, NVFP4 experts 8.44 GiB, state 0.09 GiB, workspace 1.15 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off, dflash2 0.49 GiB
+```cpp
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <iterator>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <sstream>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
+// ============================================================================
+// Custom Hasher Support
+// ============================================================================
+
+template <typename K>
+struct DefaultHasher {
+    std::size_t operator()(const K& key) const {
+        return std::hash<K>{}(key);
+    }
+};
+
+// A hasher that always returns 0 (for testing collision behavior)
+struct TrivialHasher {
+    std::size_t operator()(std::size_t) const noexcept { return 0; }
+    template <typename T>
+    std::size_t operator()(const T&) const noexcept { return 0; }
+};
+
+// ============================================================================
+// Custom Allocator Support
+// ============================================================================
+
+template <typename T>
+struct DefaultAllocator {
+    using value_type = T;
+
+    DefaultAllocator() = default;
+    template <typename U>
+    DefaultAllocator(const DefaultAllocator<U>&) {}
+
+    T* allocate(std::size_t n) {
+        if constexpr (alignof(T) > alignof(std::max_align_t)) {
+            return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{alignof(T)}));
+        } else {
+            return static_cast<T*>(::operator new(n * sizeof(T)));
+        }
+    }
+
+    void deallocate(T* p, std::size_t) noexcept {
+        ::operator delete(p);
+    }
+
+    template <typename U>
+    bool operator==(const DefaultAllocator<U>&) const noexcept { return true; }
+
+    template <typename U>
+    bool operator!=(const DefaultAllocator<U>&) const noexcept { return false; }
+};
+
+// A counting allocator that tracks allocations/deallocations
+template <typename T>
+class CountingAllocator {
+public:
+    using value_type = T;
+
+    CountingAllocator() = default;
+    explicit CountingAllocator(std::atomic<std::size_t>* alloc_count,
+                               std::atomic<std::size_t>* dealloc_count)
+        : alloc_count_(alloc_count), dealloc_count_(dealloc_count) {}
+
+    template <typename U>
+    CountingAllocator(const CountingAllocator<U>& other)
+        : alloc_count_(other.alloc_count_), dealloc_count_(other.dealloc_count_) {}
+
+    T* allocate(std::size_t n) {
+        if (alloc_count_) alloc_count_->fetch_add(n, std::memory_order_relaxed);
+        if constexpr (alignof(T) > alignof(std::max_align_t)) {
+            return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{alignof(T)}));
+        } else {
+            return static_cast<T*>(::operator new(n * sizeof(T)));
+        }
+    }
+
+    void deallocate(T* p, std::size_t) noexcept {
+        if (dealloc_count_) dealloc_count_->fetch_add(1, std::memory_order_relaxed);
+        ::operator delete(p);
+    }
+
+    template <typename U>
+    bool operator==(const CountingAllocator<U>& o) const noexcept {
+        return alloc_count_ == o.alloc_count_ && dealloc_count_ == o.dealloc_count_;
+    }
+
+    template <typename U>
+    bool operator!=(const CountingAllocator<U>& o) const noexcept {
+        return !(*this == o);
+    }
+
+private:
+    std::atomic<std::size_t>* alloc_count_ = nullptr;
+    std::atomic<std::size_t>* dealloc_count_ = nullptr;
+};
+
+// ============================================================================
+// Cache Statistics
+// ============================================================================
+
+struct CacheStats {
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t evictions = 0;
+    std::uint64_t expirations = 0;
+    std::uint64_t puts = 0;
+    std::uint64_t removes = 0;
+    std::uint64_t clears = 0;
+
+    double hitRate() const {
+        std::uint64_t total = hits + misses;
+        return total > 0 ? static_cast<double>(hits) / static_cast<double>(total) : 0.0;
+    }
+
+    double missRate() const {
+        std::uint64_t total = hits + misses;
+        return total > 0 ? static_cast<double>(misses) / static_cast<double>(total) : 0.0;
+    }
+
+    friend std::ostream& operator<<(std::ostream& os, const CacheStats& s) {
+        os << "CacheStats{hits=" << s.hits
+           << ", misses=" << s.misses
+           << ", evictions=" << s.evictions
+           << ", expirations=" << s.expirations
+           << ", puts=" << s.puts
+           << ", removes=" << s.removes
+           << ", clears=" << s.clears
+           << ", hitRate=" << s.hitRate() << "}";
+        return os;
+    }
+};
+
+// ============================================================================
+// TTL Duration Helper
+// ============================================================================
+
+using Clock = std::chrono::steady_clock;
+using TimePoint =

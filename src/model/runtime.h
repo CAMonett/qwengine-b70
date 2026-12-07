@@ -1,0 +1,197 @@
+#pragma once
+
+// ModelRuntime owns everything one loaded Qwen4-35B-A3B model needs: GPU-resident weights (FP8
+// dense + NVFP4 routed experts + optional MTP), mmap/RAM FP8 PLE n-gram table, per-sequence
+// state, workspace, and the Forward composer. Supports single-GPU (tp_size = 1) and single-process
+// peer-to-peer 2-GPU tensor parallelism (tp_size = 2).
+#include "core/arena.h"
+#include "core/host_memory.h"
+#include "io/image_preprocess.h"
+#include "io/ple_store.h"
+#include "kernels/comm/p2p_comm.h"
+#include "kernels/linear/linear.h"
+#include "kernels/qsa/qsa.h"
+#include "model/config.h"
+#include "model/dflash_weights.h"
+#include "model/forward.h"
+#include "model/state.h"
+#include "model/vision_weights.h"
+#include "model/weights.h"
+#include "model/workspace.h"
+
+#include <cuda_runtime.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace qwengine::model {
+
+struct RuntimeOptions {
+    std::filesystem::path model_dir;
+    int32_t max_context              = 131072;
+    int32_t prefill_chunk            = 4096;
+    kernels::QsaKvFormat kv          = kernels::QsaKvFormat::K8V8;
+    bool dense_bf16                  = false;
+    kernels::Fp8LinearPath fp8_path  = kernels::Fp8LinearPath::Auto;
+    bool mtp                         = true;
+    bool vision                      = true;
+    std::filesystem::path dflash_dir;
+    bool dflash_use_draft_head       = true;
+    int32_t logit_rows               = 16;
+    int read_threads                 = 8;
+    int tp_size                      = 1;
+    std::array<int, 2> devices       = {0, 1};
+};
+
+struct ImageSpan {
+    int32_t token_offset = 0;  // offset inside the `tokens` span passed to prefill()
+    int32_t token_count  = 0;  // == (grid_t * grid_h * grid_w) / 4
+    const io::PreprocessedImage* image = nullptr;
+};
+
+struct PrefillHooks {
+    // Called (after a stream sync) once the embedding (layer = -1) and each main layer finished
+    // for the chunk at rows [0, T) = positions [pos0, pos0 + T).
+    std::function<void(int32_t layer, int32_t pos0, int32_t T)> after_layer;
+    // When set, logits are computed for every position of the chunk in slices of logit_rows and
+    // passed as device FP32 [rows][248320] (valid until the callback returns).
+    std::function<void(int32_t pos0, int32_t rows, const float* logits)> on_logits;
+    // Called after every completed chunk with the new position (e.g. to take session snapshots).
+    std::function<void(int32_t position)> after_chunk;
+};
+
+class ModelRuntime {
+public:
+    explicit ModelRuntime(const RuntimeOptions& options);
+    ~ModelRuntime();
+    ModelRuntime(const ModelRuntime&)            = delete;
+    ModelRuntime& operator=(const ModelRuntime&) = delete;
+
+    [[nodiscard]] const RuntimeOptions& options() const noexcept { return options_; }
+    [[nodiscard]] const ModelConfig& config() const noexcept { return config_; }
+    [[nodiscard]] int tp_size() const noexcept { return tp_size_; }
+    [[nodiscard]] int device(int rank = 0) const noexcept { return devices_[std::size_t(rank)]; }
+    [[nodiscard]] kernels::P2pComm* comm() const noexcept { return comm_.get(); }
+
+    [[nodiscard]] const ModelWeights& weights(int rank = 0) const noexcept {
+        return weights_[std::size_t(rank)];
+    }
+    [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
+    [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] const VisionWeights& vision_weights() const noexcept { return vision_weights_; }
+    [[nodiscard]] bool has_vision() const noexcept { return vision_weights_.loaded(); }
+    [[nodiscard]] int32_t mrope_delta() const noexcept { return mrope_delta_; }
+    [[nodiscard]] ModelState& state(int rank = 0) noexcept { return *state_[std::size_t(rank)]; }
+    [[nodiscard]] const ModelState& state(int rank = 0) const noexcept {
+        return *state_[std::size_t(rank)];
+    }
+    [[nodiscard]] Workspace& ws(int rank = 0) noexcept {
+        return workspace_[std::size_t(rank)]->get();
+    }
+    [[nodiscard]] const WorkspaceBuffer& workspace_buffer(int rank = 0) const noexcept {
+        return *workspace_[std::size_t(rank)];
+    }
+    [[nodiscard]] Forward& forward(int rank = 0) noexcept { return *forward_[std::size_t(rank)]; }
+    [[nodiscard]] cudaStream_t stream(int rank = 0) const noexcept {
+        return stream_[std::size_t(rank)];
+    }
+    [[nodiscard]] io::PleStore& ple_store() noexcept { return *ple_store_; }
+    [[nodiscard]] const io::PleStore& ple_store() const noexcept { return *ple_store_; }
+    [[nodiscard]] uint8_t* ple_staging_host() const noexcept {
+        return static_cast<uint8_t*>(ple_buf_.data());
+    }
+    [[nodiscard]] const uint8_t* ple_staging_device() const noexcept {
+        return static_cast<const uint8_t*>(ple_buf_.device_ptr());
+    }
+    [[nodiscard]] std::size_t host_pinned_bytes() const noexcept {
+        return ple_buf_.size() + (input_staging_ ? input_staging_->size() : 0);
+    }
+
+    // New sequence: zero all state, position 0, n-gram history at sequence start.
+    void reset_sequence();
+    [[nodiscard]] int32_t position() const noexcept { return position_; }
+    [[nodiscard]] const io::NgramHistory& ngram_history() const noexcept { return history_; }
+
+    // Eager prefill of `tokens` at the current position (chunks of prefill_chunk). When MTP is
+    // enabled, the MTP layer runs over every prompt position whose next token is known.
+    // Optional `images` gives sorted, non-overlapping spans of <|image_pad|> tokens within
+    // `tokens` to encode with the vision tower and scatter at layer 0 with 3D M-RoPE.
+    void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
+                 std::optional<int32_t> next_token = std::nullopt,
+                 std::span<const ImageSpan> images = {});
+    [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
+
+    // Next nonzero step sequence number (used by draft RNG).
+    uint32_t next_seq();
+
+    // Advance position/history after tokens were committed by a decode/verify step.
+    void commit(std::span<const int32_t> tokens);
+
+    // DFlash2 per-sequence recently-used out-of-draft-vocab token supplement (<= 512 ids).
+    void reset_dflash_supplement(std::span<const int32_t> seed_tokens = {});
+    void note_dflash_tokens(std::span<const int32_t> tokens);
+    void sync_dflash_supplement(cudaStream_t s);
+
+    // Session snapshots (GDN recurrent + conv, PLE conv, indexer raw-key rings).
+    [[nodiscard]] std::size_t snapshot_bytes() const;
+    void snapshot_to(void* host) const;
+    void restore_from(const void* host, int32_t position, const io::NgramHistory& history);
+
+    [[nodiscard]] std::string summary() const;
+
+private:
+    struct ChunkVisual {
+        const int32_t* mrope_positions = nullptr;  // host [T * 3]
+        const int32_t* visual_indices  = nullptr;  // host [num_visual]
+        int32_t num_visual             = 0;
+        std::array<const __nv_bfloat16*, 2> visual_embeds{nullptr, nullptr};
+        int32_t end_mrope_delta        = 0;
+        bool update_mrope_delta        = false;
+    };
+
+    void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
+                       const PrefillHooks* hooks, const ChunkVisual* visual = nullptr);
+
+    RuntimeOptions options_;
+    int tp_size_ = 1;
+    std::array<int, 2> devices_{0, 1};
+    ModelConfig config_;
+    std::unique_ptr<kernels::P2pComm> comm_;
+    std::array<cudaStream_t, 2> stream_{nullptr, nullptr};
+    std::array<cudaStream_t, 2> bg_stream_{nullptr, nullptr};   // lowest priority; verify GDN/PLE folds
+    std::array<cudaStream_t, 2> aux_stream_{nullptr, nullptr};  // short parallel branches inside a layer
+    std::array<ModelWeights, 2> weights_{};
+    DFlashWeights dflash_weights_;
+    VisionWeights vision_weights_;
+    std::unique_ptr<io::PleStore> ple_store_;
+    std::array<std::unique_ptr<ModelState>, 2> state_{};
+    std::array<std::unique_ptr<WorkspaceBuffer>, 2> workspace_{};
+    std::array<std::unique_ptr<kernels::CublasLtContext>, 2> cublas_{};
+    MappedHostBuffer ple_buf_;
+    std::unique_ptr<PinnedHostBuffer> input_staging_;
+    std::array<std::unique_ptr<Forward>, 2> forward_{};
+    io::NgramHistory history_{};
+    int32_t position_    = 0;
+    int32_t mrope_delta_ = 0;
+    int32_t last_rows_   = 0;
+    uint32_t seq_        = 0;
+
+    // Host tracking for DFlash2 per-sequence supplement (only active when draft_head is built).
+    std::vector<uint8_t> dflash_in_draft_vocab_;
+    std::vector<uint32_t> dflash_supp_stamp_;
+    uint32_t dflash_supp_epoch_ = 1;
+    std::array<int32_t, kernels::kDflashMaxSupplement> dflash_supp_ids_{};
+    int32_t dflash_supp_count_     = 0;
+    int32_t dflash_supp_write_pos_ = 0;
+    bool dflash_supp_dirty_        = true;
+    std::unique_ptr<PinnedHostBuffer> dflash_supp_stage_;
+};
+
+}  // namespace qwengine::model

@@ -1,0 +1,28 @@
+
+==================== GDN TP1 (30 layers = 60 MB state) ====================
+  T=1 baseline_4k(dec)        :  607.0 us x30 (20.23 us/layer) rel=0.00e+00
+  T=1 conv+grec_t8+norm(3k)   :  598.1 us x30 (19.94 us/layer) rel=0.00e+00
+  T=1 conv+fused_wg512(2k)    :  584.9 us x30 (19.50 us/layer) rel=0.00e+00
+  T=1 conv+fused_wg1024(2k)   :  574.2 us x30 (19.14 us/layer) rel=0.00e+00
+  T=4 baseline_4k(ver)        :  827.1 us x30 (27.57 us/layer) rel=0.00e+00
+  T=4 conv+grec_t8+norm(3k)   :  800.1 us x30 (26.67 us/layer) rel=0.00e+00
+  T=4 conv+v2_wg512(2k)       :  611.4 us x30 (20.38 us/layer) rel=0.00e+00
+  T=4 conv+v2_wg1024(2k)      :  505.6 us x30 (16.85 us/layer) rel=0.00e+00
+  T=8 baseline_4k(ver)        :  946.0 us x30 (31.53 us/layer) rel=0.00e+00
+  T=8 conv+grec_t8+norm(3k)   :  981.2 us x30 (32.71 us/layer) rel=0.00e+00
+  T=8 conv+v2_wg512(2k)       :  810.7 us x30 (27.02 us/layer) rel=0.00e+00
+  T=8 conv+v2_wg1024(2k)      :  511.5 us x30 (17.05 us/layer) rel=0.00e+00
+
+==================== GDN TP2 (30 layers = 30 MB state) ====================
+  T=1 baseline_4k(dec)        :  292.0 us x30 ( 9.73 us/layer) rel=0.00e+00
+  T=1 conv+grec_t8+norm(3k)   :  223.1 us x30 ( 7.44 us/layer) rel=0.00e+00
+  T=1 conv+fused_wg512(2k)    :  222.1 us x30 ( 7.40 us/layer) rel=0.00e+00
+  T=1 conv+fused_wg1024(2k)   :  214.7 us x30 ( 7.16 us/layer) rel=0.00e+00
+  T=4 baseline_4k(ver)        :  310.2 us x30 (10.34 us/layer) rel=0.00e+00
+  T=4 conv+grec_t8+norm(3k)   :  311.6 us x30 (10.39 us/layer) rel=0.00e+00
+  T=4 conv+v2_wg512(2k)       :  288.7 us x30 ( 9.62 us/layer) rel=0.00e+00
+  T=4 conv+v2_wg1024(2k)      :  254.4 us x30 ( 8.48 us/layer) rel=0.00e+00
+  T=8 baseline_4k(ver)        :  409.5 us x30 (13.65 us/layer) rel=0.00e+00
+  T=8 conv+grec_t8+norm(3k)   :  435.9 us x30 (14.53 us/layer) rel=0.00e+00
+  T=8 conv+v2_wg512(2k)       :  417.6 us x30 (13.92 us/layer) rel=0.00e+00
+  T=8 conv+v2_wg1024(2k)      :  349.8 us x30 (11.66 us/layer) rel=0.00e+00

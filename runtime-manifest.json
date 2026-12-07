@@ -1,0 +1,49 @@
+{
+  "name": "Qwen4-35B-A3B NVFP4 - qwengine (Intel Arc Pro B70 / Battlemage)",
+  "runtime": {
+    "backend": "SYCL",
+    "device_selector": "level_zero:gpu",
+    "sycl_aot": "intel_gpu_bmg_g31",
+    "oneapi_root_default": "/opt/intel/oneapi",
+    "python_packages": [
+      "huggingface_hub",
+      "hf_xet"
+    ]
+  },
+  "serving": {
+    "host": "127.0.0.1",
+    "port": 8002,
+    "ctx": 131072,
+    "prefill_chunk": 4096,
+    "snapshots": 4,
+    "default_max_tokens": 8192,
+    "kv": "k8v8",
+    "spec": "auto",
+    "model_id": "qwen4-35b-a3b"
+  },
+  "variants": {
+    "stock": {
+      "label": "Qwen4-35B-A3B NVFP4 (stock)",
+      "repo_id": "RadixArk/Qwen4-35B-A3B-NVFP4",
+      "directory": "qwen4-35b-a3b-nvfp4",
+      "model_id": "qwen4-35b-a3b"
+    },
+    "abliterated": {
+      "label": "Qwen4-35B-A3B NVFP4 Abliterated (v2)",
+      "repo_id": "satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated",
+      "directory": "qwen4-35b-a3b-nvfp4-abliterated",
+      "model_id": "qwen4-35b-a3b-abliterated"
+    },
+    "fp8": {
+      "label": "Qwen4-35B-A3B FP8 Abliterated (load-time FP8->NVFP4)",
+      "repo_id": "slugger2333/Qwen4-35B-A3B-FP8-Abliterated",
+      "directory": "qwen4-35b-a3b-fp8-abliterated",
+      "model_id": "qwen4-35b-a3b-fp8-abliterated"
+    },
+    "dflash2": {
+      "label": "Qwen4-35B-A3B DFlash2 drafter",
+      "repo_id": "RadixArk/Qwen4-35B-A3B-Dflash2",
+      "directory": "qwen4-35b-a3b-dflash2"
+    }
+  }
+}

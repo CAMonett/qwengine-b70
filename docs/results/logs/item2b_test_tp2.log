@@ -1,0 +1,10 @@
+Running TP2 kernel & P2P tests...
+  P2pComm (eager + 50x dual CUDA Graph + gather_logits + send_bytes) ok (max_err=2.38419e-07)
+  MoE decode M=1 TP2 vs TP1 (max_diff=0.00244141, max_mag=16202.7, rel=1.50679e-07)
+  MoE decode M=8 TP2 vs TP1 (max_diff=0.00292969, max_mag=16178.4, rel=1.81086e-07)
+  MoE prefill T=64 TP2 vs TP1 (max_diff=53.9717, max_mag=18598, rel=0.00290201)
+  GDN prefill T=128 TP2 vs TP1 ok (max_diff=0)
+  QSA fmt=2 T=64 TP2 vs TP1 bit-exact ok
+  QSA fmt=0 T=64 TP2 vs TP1 bit-exact ok
+  QSA fmt=1 T=64 TP2 vs TP1 bit-exact ok
+All TP2 tests passed.

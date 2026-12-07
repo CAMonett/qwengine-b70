@@ -1,0 +1,12 @@
+[qwengine-bench] loading ~/models/qwengine/qwen4-35b-a3b-nvfp4
+[2026-12-06 20:16:32.399] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.25s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 20:16:34.886] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.49s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 20:16:35.166] [info] loaded DFlash2 (qwen4-35b-a3b-dflash2) in 0.28s: 498.9 MiB VRAM (fp8 255.2 + bf16 243.7), taps=[19,23,27,31,35], block=8, window=2048, causal=true
+[2026-12-06 20:16:35.172] [info] Draft head: 32768 draft-vocabulary rows (64.0 MiB) + 512-token per-sequence supplement
+[2026-12-06 20:16:35.233] [info] runtime ready in 5.6 s: tp 2 (gpus 0,1), per-gpu: dense 1.37 GiB, NVFP4 experts 8.44 GiB, state 0.05 GiB, workspace 1.15 GiB, PLE mmap 19.07 GiB, ctx 657, chunk 4096, kv k8v8, dense fp8, mtp off, dflash2 0.49 GiB
+[qwengine-bench] test 1/1 pp512+tg128
+qwengine-bench  gpu: Intel(R) Arc(TM) Pro B70 Graphics  model: ~/models/qwengine/qwen4-35b-a3b-nvfp4
+spec: dflash  kv: k8v8  dense: fp8  ctx: 657  prefill-chunk: 4096  vram: 11.49 GiB  reps: 3 (+1 warmup)
+
+test                     prefill tok/s        decode tok/s   mtp a/r   lkp a/r    ple-rows
+pp512+tg128            1844.22 ± 1.01      129.80 ± 0.28      0.79      0.00       51456

@@ -1,0 +1,137 @@
+// Host unit tests for Qwen4 frontend (chat template, tokenizer, reasoning/tool-call output
+// session), speculation controller widths, and CLI option parsing.
+#include "core/path_redact.h"
+#include "engine/speculation.h"
+#include "qwengine/types.h"
+#include "serve/cli_common.h"
+#include "text/frontend.h"
+#include "text/output_session.h"
+
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace qwengine;
+
+void require(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+void test_reasoning_effort_and_cli() {
+    require(parse_reasoning_effort("xhigh") == ReasoningEffort::XHigh, "parse xhigh");
+    require(parse_reasoning_effort("high") == ReasoningEffort::High, "parse high");
+    require(parse_reasoning_effort("low") == ReasoningEffort::Low, "parse low");
+    require(parse_reasoning_effort("off") == ReasoningEffort::None, "parse off");
+    require(parse_reasoning_effort("none") == ReasoningEffort::None, "parse none");
+    require(reasoning_effort_name(ReasoningEffort::None) == "off", "name off");
+
+    EngineOptions opts;
+    const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192"};
+    int i = 0;
+    while (i < 6) {
+        std::string_view arg = argv[i++];
+        auto val = [&](const char*) { return argv[i++]; };
+        require(serve::parse_engine_flag(arg, val, opts), "parse_engine_flag");
+    }
+    serve::validate_engine_options(opts);
+    require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192,
+            "parsed EngineOptions");
+    std::cout << "  reasoning_effort & cli_common ok\n";
+}
+
+void test_speculation_controller() {
+    static_assert(engine::SpeculationController::kMaxWidth == 8);
+    static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
+    engine::SpeculationController ctrl(engine::SpeculationMode::Auto);
+    ctrl.record_step(1, 0.0040, 0.0);
+    ctrl.record_step(4, 0.0045, 0.0);
+    auto d = ctrl.decide(3, 7, 0.2f);
+    require(d.width() >= 1 && d.width() <= 8, "speculation width within 1..8");
+    require(d.source == engine::SpecSource::Mtp, "expected MTP when lookup prob is low");
+    std::cout << "  speculation_controller ok\n";
+}
+
+void test_qwen4_frontend_if_present() {
+    const std::filesystem::path tok_dir = "/mnt/data/qwen4/nvfp4/tokenizer-compat";
+    if (!std::filesystem::exists(tok_dir / "tokenizer.json")) {
+        std::cout << "  qwen4 frontend skipped (model dir not present)\n";
+        return;
+    }
+    auto fe = text::Frontend::load(tok_dir, text::FrontendOptions{{}, 8192});
+
+    // 1. Default (high) reasoning starts in reasoning.
+    PromptInput in_high;
+    in_high.messages.push_back({ChatRole::User, "Hello!"});
+    auto p_high = fe.prepare(in_high);
+    require(p_high.starts_in_reasoning, "default reasoning_effort=high should start in reasoning");
+    require(p_high.rendered.find("Reasoning effort is set to high.") != std::string::npos,
+            "default system prompt should state effort=high");
+
+    // 2. reasoning_effort=off disables thinking.
+    PromptInput in_off;
+    in_off.messages.push_back({ChatRole::User, "Hello!"});
+    in_off.options.reasoning_effort = ReasoningEffort::None;
+    auto p_off = fe.prepare(in_off);
+    require(!p_off.starts_in_reasoning, "effort=off should not start in reasoning");
+    require(p_off.rendered.find("Reasoning effort is set to off.") != std::string::npos,
+            "effort=off system prompt mismatch");
+
+    // 3. OutputSession splits </think> and parses <tool_call> even though both are special=true.
+    PromptInput in_tool;
+    in_tool.messages.push_back({ChatRole::User, "What is the weather in NYC?"});
+    in_tool.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})");
+    auto p_tool = fe.prepare(in_tool);
+    require(p_tool.starts_in_reasoning, "tool prompt starts in reasoning");
+
+    auto sess = fe.make_output_session(p_tool, StopPolicy{}, OutputOptions{}, ThinkingControlOptions{});
+    const std::string sim =
+        "Let me check.</think><tool_call>\n<function=get_weather>\n<parameter=city>\nNYC\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    auto ids = fe.tokenize_text(sim);
+    std::string reasoning, content;
+    for (TokenId id : ids) {
+        auto dec = sess.preview_model(std::span<const TokenId>(&id, 1), 64, FinishReason::OutputLimit);
+        for (const auto& delta : sess.commit_preview()) {
+            (delta.channel == OutputChannel::Reasoning ? reasoning : content) += delta.text;
+        }
+        if (dec.finished()) break;
+    }
+    auto calls = sess.take_tool_calls();
+    require(reasoning == "Let me check.", "reasoning channel mismatch");
+    require(calls.size() == 1 && calls[0].name == "get_weather", "tool call parse failed");
+    require(calls[0].arguments_json.find("NYC") != std::string::npos, "tool call args mismatch");
+    std::cout << "  qwen4 frontend + reasoning + tool-call parsing ok\n";
+}
+
+void test_path_redaction() {
+    const char* home_env = std::getenv("HOME");
+    if (home_env != nullptr && home_env[0] != '\0' && std::string_view(home_env) != "/") {
+        std::string home(home_env);
+        while (home.size() > 1 && home.back() == '/') home.pop_back();
+        require(redact_home_path(std::filesystem::path(home) / "models/qwen4") == "~/models/qwen4",
+                "redact_home_path prefix mismatch");
+        require(redact_home_in_text("loaded from " + home + "/a and " + home + "x/b") ==
+                    "loaded from ~/a and " + home + "x/b",
+                "redact_home_in_text boundary mismatch");
+    }
+    std::cout << "  home path redaction ok\n";
+}
+
+}  // namespace
+
+int main() {
+    std::cout << "[test_text_and_spec]\n";
+    test_reasoning_effort_and_cli();
+    test_speculation_controller();
+    test_qwen4_frontend_if_present();
+    test_path_redaction();
+    std::cout << "PASS\n";
+    return 0;
+}

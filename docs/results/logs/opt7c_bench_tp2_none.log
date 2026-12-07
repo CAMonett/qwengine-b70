@@ -1,0 +1,8 @@
+[2026-12-06 18:08:07.256] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.28s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 18:08:09.814] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.56s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 18:08:09.875] [info] runtime ready in 5.5 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 0.04 GiB, workspace 1.10 GiB, PLE mmap 19.07 GiB, ctx 657, chunk 4096, kv k8v8, dense fp8, mtp off
+qwengine-bench  gpu: Intel(R) Arc(TM) Pro B70 Graphics  model: ~/models/qwengine/qwen4-35b-a3b-nvfp4
+spec: none  kv: k8v8  dense: fp8  ctx: 657  prefill-chunk: 4096  vram: 10.88 GiB  reps: 3 (+1 warmup)
+
+test                     prefill tok/s        decode tok/s   mtp a/r   lkp a/r    ple-rows
+pp512+tg128            1850.92 ± 6.36      143.01 ± 0.22      0.00      0.00       30720

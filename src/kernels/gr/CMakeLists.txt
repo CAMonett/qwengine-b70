@@ -1,0 +1,10 @@
+# Gated-residual stream norm + inject (see gr.h).
+if(QWENGINE_BACKEND STREQUAL "SYCL")
+  add_library(qwengine_kernels_gr STATIC sycl/gr_sycl.cpp)
+  qwengine_cuda_target(qwengine_kernels_gr)
+else()
+  add_library(qwengine_kernels_gr STATIC gr.cu)
+  qwengine_cuda_target(qwengine_kernels_gr)
+endif()
+qwengine_internal_includes(qwengine_kernels_gr)
+target_link_libraries(qwengine_kernels_gr PUBLIC qwengine_core qwengine_kernels_linear)

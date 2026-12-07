@@ -1,0 +1,114 @@
+[2026-12-06 16:10:34.223] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.38s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:10:38.155] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 3.93s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:10:38.217] [info] runtime ready in 7.0 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 0.08 GiB, workspace 1.10 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off
+```json
+{
+  "platform": {
+    "name": "NebulaMesh",
+    "version": "3.14.0",
+    "region": "us-east-1",
+    "cluster": "prod-k8s-07",
+    "services": [
+      {
+        "id": "svc-auth-gateway",
+        "name": "auth-gateway",
+        "team": "identity-platform",
+        "language": "go",
+        "runtime_version": "1.22.4",
+        "replicas": 5,
+        "ports": [
+          { "name": "http", "port": 8080, "protocol": "TCP" },
+          { "name": "grpc", "port": 9090, "protocol": "TCP" },
+          { "name": "metrics", "port": 9091, "protocol": "TCP" }
+        ],
+        "environment_variables": [
+          { "key": "JWT_SIGNING_KEY_PATH", "value": "/secrets/jwt/signing.pem" },
+          { "key": "TOKEN_TTL_SECONDS", "value": "3600" },
+          { "key": "REFRESH_TOKEN_TTL_SECONDS", "value": "604800" },
+          { "key": "REDIS_CLUSTER_ENDPOINTS", "value": "redis-auth.prod.internal:6379,redis-auth-replica.prod.internal:6379" },
+          { "key": "OAUTH_PROVIDERS", "value": "google,github,okta" },
+          { "key": "LOG_LEVEL", "value": "info" }
+        ],
+        "healthcheck": { "path": "/healthz", "interval_sec": 10, "timeout_sec": 3, "retries": 3 },
+        "resource_limits": { "cpu_millicores": 500, "memory_mib": 512 },
+        "dependencies": ["svc-user-profile", "svc-notification-hub"],
+        "sla_target_pct": 99.99,
+        "endpoints": [
+          {
+            "method": "POST",
+            "path": "/api/v1/auth/login",
+            "auth_required": false,
+            "request_schema": {
+              "type": "object",
+              "properties": {
+                "email": { "type": "string", "format": "email" },
+                "password": { "type": "string", "minLength": 8 },
+                "mfa_code": { "type": "string", "pattern": "^[0-9]{6}$" }
+              },
+              "required": ["email", "password"]
+            },
+            "response_schema": {
+              "type": "object",
+              "properties": {
+                "access_token": { "type": "string" },
+                "refresh_token": { "type": "string" },
+                "expires_in": { "type": "integer" },
+                "token_type": { "type": "string", "enum": ["Bearer"] }
+              }
+            }
+          },
+          {
+            "method": "POST",
+            "path": "/api/v1/auth/refresh",
+            "auth_required": true,
+            "request_schema": {
+              "type": "object",
+              "properties": {
+                "refresh_token": { "type": "string" }
+              },
+              "required": ["refresh_token"]
+            },
+            "response_schema": {
+              "type": "object",
+              "properties": {
+                "access_token": { "type": "string" },
+                "refresh_token": { "type": "string" },
+                "expires_in": { "type": "integer" }
+              }
+            }
+          },
+          {
+            "method": "POST",
+            "path": "/api/v1/auth/revoke",
+            "auth_required": true,
+            "request_schema": {
+              "type": "object",
+              "properties": {
+                "token": { "type": "string" },
+                "reason": { "type": "string", "enum": ["logout", "compromise", "rotation"] }
+              },
+              "required": ["token"]
+            },
+            "response_schema": {
+              "type": "object",
+              "properties": {
+                "revoked": { "type": "boolean" },
+                "revoked_at": { "type": "string", "format": "date-time" }
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "svc-user-profile",
+        "name": "user-profile",
+        "team": "identity-platform",
+        "language": "java",
+        "runtime_version": "21.0.3",
+        "replicas": 4,
+        "ports": [
+          { "name": "http", "port": 8080, "protocol": "TCP" },
+          { "name": "management", "port": 8081, "protocol": "TCP" }
+        ],
+        "environment_variables": [
+          { "key": "SPRING_DATASOURCE_URL", "value": "jdbc:postgresql://pg-user-prod.internal:5432/userdb"

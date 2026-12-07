@@ -1,0 +1,177 @@
+[2026-12-06 16:09:57.376] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.30s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:09:59.926] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.55s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:10:00.096] [info] loaded DFlash2 (qwen4-35b-a3b-dflash2) in 0.17s: 498.9 MiB VRAM (fp8 255.2 + bf16 243.7), taps=[19,23,27,31,35], block=8, window=2048, causal=true
+[2026-12-06 16:10:00.100] [info] Draft head: 32768 draft-vocabulary rows (64.0 MiB) + 512-token per-sequence supplement
+[2026-12-06 16:10:00.159] [info] runtime ready in 5.7 s: tp 2 (gpus 0,1), per-gpu: dense 1.37 GiB, NVFP4 experts 8.44 GiB, state 0.09 GiB, workspace 1.15 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off, dflash2 0.49 GiB
+```python
+"""
+sql_parser.py — Lexer, recursive-descent SQL parser, typed AST, pretty-printer, and tests.
+
+Supports: SELECT, DISTINCT, FROM, INNER/LEFT JOIN (ON), WHERE (nested boolean expressions,
+comparisons, AND/OR/NOT, parentheses), GROUP BY, HAVING, ORDER BY (ASC/DESC), LIMIT.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from typing import Union
+
+
+# =============================================================================
+# TOKEN DEFINITIONS
+# =============================================================================
+
+class TokenType(Enum):
+    # Keywords
+    SELECT = auto()
+    DISTINCT = auto()
+    AS = auto()
+    FROM = auto()
+    WHERE = auto()
+    AND = auto()
+    OR = auto()
+    NOT = auto()
+    INNER = auto()
+    LEFT = auto()
+    JOIN = auto()
+    ON = auto()
+    GROUP = auto()
+    BY = auto()
+    HAVING = auto()
+    ORDER = auto()
+    ASC = auto()
+    DESC = auto()
+    LIMIT = auto()
+    IS = auto()
+    IN = auto()
+    BETWEEN = auto()
+    LIKE = auto()
+    NULL = auto()
+    TRUE = auto()
+    FALSE = auto()
+    CASE = auto()
+    WHEN = auto()
+    THEN = auto()
+    ELSE = auto()
+    END = auto()
+    EXISTS = auto()
+    ANY = auto()
+    ALL = auto()
+    SOME = auto()
+    # Identifiers and literals
+    IDENTIFIER = auto()
+    INTEGER = auto()
+    FLOAT = auto()
+    STRING = auto()
+    STAR = auto()
+    # Operators
+    EQ = auto()       # =
+    NEQ = auto()      # != or <>
+    LT = auto()       # <
+    GT = auto()       # >
+    LTE = auto()      # <=
+    GTE = auto()      # >=
+    PLUS = auto()     # +
+    MINUS = auto()    # -
+    SLASH = auto()    # /
+    CONCAT = auto()   # ||
+    # Punctuation
+    LPAREN = auto()
+    RPAREN = auto()
+    COMMA = auto()
+    DOT = auto()
+    SEMICOLON = auto()
+    # End
+    EOF = auto()
+
+
+KEYWORDS: dict[str, TokenType] = {
+    "SELECT": TokenType.SELECT,
+    "DISTINCT": TokenType.DISTINCT,
+    "AS": TokenType.AS,
+    "FROM": TokenType.FROM,
+    "WHERE": TokenType.WHERE,
+    "AND": TokenType.AND,
+    "OR": TokenType.OR,
+    "NOT": TokenType.NOT,
+    "INNER": TokenType.INNER,
+    "LEFT": TokenType.LEFT,
+    "JOIN": TokenType.JOIN,
+    "ON": TokenType.ON,
+    "GROUP": TokenType.GROUP,
+    "BY": TokenType.BY,
+    "HAVING": TokenType.HAVING,
+    "ORDER": TokenType.ORDER,
+    "ASC": TokenType.ASC,
+    "DESC": TokenType.DESC,
+    "LIMIT": TokenType.LIMIT,
+    "IS": TokenType.IS,
+    "IN": TokenType.IN,
+    "BETWEEN": TokenType.BETWEEN,
+    "LIKE": TokenType.LIKE,
+    "NULL": TokenType.NULL,
+    "TRUE": TokenType.TRUE,
+    "FALSE": TokenType.FALSE,
+    "CASE": TokenType.CASE,
+    "WHEN": TokenType.WHEN,
+    "THEN": TokenType.THEN,
+    "ELSE": TokenType.ELSE,
+    "END": TokenType.END,
+    "EXISTS": TokenType.EXISTS,
+    "ANY": TokenType.ANY,
+    "ALL": TokenType.ALL,
+    "SOME": TokenType.SOME,
+}
+
+
+@dataclass(frozen=True)
+class Token:
+    type: TokenType
+    value: str
+    line: int
+    col: int
+
+    def __repr__(self) -> str:
+        return f"Token({self.type.name}, {self.value!r}, L{self.line}:{self.col})"
+
+
+# =============================================================================
+# LEXER
+# =============================================================================
+
+class LexError(Exception):
+    def __init__(self, message: str, line: int, col: int):
+        super().__init__(f"Lex error at line {line}, col {col}: {message}")
+        self.line = line
+        self.col = col
+
+
+class Lexer:
+    """Tokenizer for SQL strings."""
+
+    def __init__(self, source: str):
+        self.source = source
+        self.pos = 0
+        self.line = 1
+        self.col = 1
+
+    def tokenize(self) -> list[Token]:
+        tokens: list[Token] = []
+        while self.pos < len(self.source):
+            self._skip_whitespace_and_comments()
+            if self.pos >= len(self.source):
+                break
+            tok = self._next_token()
+            if tok is not None:
+                tokens.append(tok)
+        tokens.append(Token(TokenType.EOF, "", self.line, self.col))
+        return tokens
+
+    def _skip_whitespace_and_comments(self) -> None:
+        while self.pos < len(self.source):
+            ch = self.source[self.pos]
+            if ch in (' ', '\t', '\r', '\n'):
+                self._advance()

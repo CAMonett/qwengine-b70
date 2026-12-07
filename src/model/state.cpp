@@ -1,0 +1,169 @@
+#include "model/state.h"
+
+#include "core/device.h"
+#include "core/model_dims.h"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+
+namespace qwengine::model {
+namespace {
+
+constexpr std::size_t kAlign = 256;
+constexpr std::size_t align_up(std::size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
+
+int32_t round_capacity(int32_t tokens) {
+  if (tokens <= 0) throw std::invalid_argument("max_context must be positive");
+  const int32_t page = kernels::kQsaKvPageTokens;
+  if (tokens > std::numeric_limits<int32_t>::max() - (page - 1))
+    throw std::invalid_argument("max_context exceeds the page-aligned position range");
+  return (tokens + page - 1) / page * page;
+}
+
+struct Layout {
+  std::size_t gdn_pool = 0, gdn_records = 0, gdn_control = 0;
+  int32_t num_qsa = kQsaCaches;
+  std::array<std::size_t, kQsaCaches> kv{}, indexer{};
+  std::size_t ple = 0, mrope_delta = 0, mrope_rings = 0, mrope_rings_bytes = 0;
+  std::size_t dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
+  std::size_t gdn_pool_bytes = 0, kv_bytes = 0, indexer_bytes = 0;
+};
+
+Layout layout(const StateOptions& o) {
+  const int32_t cap = round_capacity(o.max_context);
+  Layout l;
+  l.num_qsa = o.has_mtp ? kQsaCaches : kMtpCache;
+  std::size_t off = 0;
+  l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(1, o.tp);
+  l.gdn_pool = off;    off = align_up(off + l.gdn_pool_bytes);
+  l.gdn_records = off; off = align_up(off + kernels::gdn_records_bytes(o.tp));
+  l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
+  l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap, o.tp);
+  l.indexer_bytes = kernels::indexer_state_bytes(cap);
+  for (int i = 0; i < l.num_qsa; ++i) {
+    l.kv[std::size_t(i)] = off;      off = align_up(off + l.kv_bytes);
+    l.indexer[std::size_t(i)] = off; off = align_up(off + l.indexer_bytes);
+  }
+  l.ple = off; off = align_up(off + std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2);
+  l.mrope_delta = off; off = align_up(off + sizeof(int32_t));
+  l.mrope_rings = off;
+  l.mrope_rings_bytes = std::size_t(l.num_qsa) * align_up(16 * 3 * sizeof(int32_t));
+  off = align_up(off + l.mrope_rings_bytes);
+  if (o.has_dflash) {
+    const std::size_t layer_kv_bytes =
+        std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim * sizeof(__nv_bfloat16);
+    l.dflash_ring = off;
+    l.dflash_ring_bytes = std::size_t(kernels::kDflashLayers) * 2 * layer_kv_bytes;
+    off = align_up(off + l.dflash_ring_bytes);
+  }
+  l.total = off;
+  return l;
+}
+
+}  // namespace
+
+std::size_t ModelState::device_bytes(const StateOptions& options) { return layout(options).total; }
+
+std::vector<PositionRegion> ModelState::position_regions(const StateOptions& options) {
+  const Layout l = layout(options);
+  const int32_t cap = round_capacity(options.max_context);
+  const auto planes = kernels::qsa_kv_planes(options.kv_format, cap, options.tp);
+  std::vector<PositionRegion> regions;
+  for (int i = 0; i < l.num_qsa; ++i) {
+    for (const auto& p : planes)
+      if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(cap)});
+    // Block keys: one 128-wide bf16 row per 4 tokens, after the 16-entry raw-key ring.
+    const std::size_t keys = std::size_t(cap / 4) * 128 * 2;
+    regions.push_back({l.indexer[std::size_t(i)] + align_up(16 * 128 * 2), keys, keys / std::size_t(cap)});
+  }
+  return regions;
+}
+
+ModelState::ModelState(const StateOptions& options, void* memory)
+    : options_(options), capacity_(round_capacity(options.max_context)) {
+  const Layout l = layout(options);
+  bytes_ = l.total;
+  if (memory) {
+    base_ = static_cast<unsigned char*>(memory);
+  } else {
+    buffer_ = DeviceBuffer(l.total);
+    buffer_.fill(0);
+    base_ = static_cast<unsigned char*>(buffer_.p);
+  }
+  auto* base = base_;
+  gdn_pool_bytes_ = l.gdn_pool_bytes;
+  gdn_pool_ = kernels::gdn_state_pool_bind(base + l.gdn_pool, l.gdn_pool_bytes, 1, options.tp);
+  gdn_records_ =
+      kernels::gdn_records_bind(base + l.gdn_records, kernels::gdn_records_bytes(options.tp), options.tp);
+  gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base + l.gdn_control);
+  num_qsa_caches_ = l.num_qsa;
+  for (int i = 0; i < l.num_qsa; ++i) {
+    QsaLayerState& q = qsa_[std::size_t(i)];
+    q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_,
+                                      options.tp);
+    auto* ix = base + l.indexer[std::size_t(i)];
+    q.ring = reinterpret_cast<__nv_bfloat16*>(ix);
+    q.block_keys = reinterpret_cast<__nv_bfloat16*>(ix + align_up(16 * 128 * 2));
+    q.mrope_ring = reinterpret_cast<int32_t*>(
+        base + l.mrope_rings + std::size_t(i) * align_up(16 * 3 * sizeof(int32_t)));
+    if (align_up(16 * 128 * 2) + std::size_t(capacity_ / 4) * 128 * 2 > l.indexer_bytes)
+      throw std::logic_error("indexer state layout does not fit indexer_state_bytes");
+  }
+  ple_state_ = reinterpret_cast<__nv_bfloat16*>(base + l.ple);
+  mrope_delta_ = reinterpret_cast<int32_t*>(base + l.mrope_delta);
+  mrope_rings_base_ = base + l.mrope_rings;
+  mrope_rings_bytes_ = l.mrope_rings_bytes;
+  if (options.has_dflash) {
+    dflash_ring_base_ = base + l.dflash_ring;
+    dflash_ring_bytes_ = l.dflash_ring_bytes;
+    const std::size_t elems =
+        std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim;
+    auto* p = reinterpret_cast<__nv_bfloat16*>(dflash_ring_base_);
+    for (int i = 0; i < kernels::kDflashLayers; ++i) {
+      dflash_k_[std::size_t(i)] = p;
+      p += elems;
+      dflash_v_[std::size_t(i)] = p;
+      p += elems;
+    }
+  }
+}
+
+void ModelState::reset(cudaStream_t stream) {
+  std::size_t at = 0;
+  for (const PositionRegion& r : position_regions(options_)) {
+    if (r.offset > at) CUDA_CHECK(cudaMemsetAsync(base_ + at, 0, r.offset - at, stream));
+    at = std::max(at, r.offset + r.bytes);
+  }
+  if (bytes_ > at) CUDA_CHECK(cudaMemsetAsync(base_ + at, 0, bytes_ - at, stream));
+  const kernels::GdnStepControl control{0, 0, 0, 0};
+  CUDA_CHECK(cudaMemcpyAsync(gdn_control_, &control, sizeof(control), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+}
+
+float* ModelState::gdn_recurrent(int32_t gdn_layer) const {
+  return kernels::gdn_recurrent_state(gdn_pool_, 0, gdn_layer);
+}
+
+__nv_bfloat16* ModelState::gdn_conv(int32_t gdn_layer) const {
+  return kernels::gdn_conv_state(gdn_pool_, 0, gdn_layer);
+}
+
+std::vector<ModelState::Region> ModelState::snapshot_regions() const {
+  std::vector<Region> r;
+  r.reserve(std::size_t(5 + num_qsa_caches_ + (options_.has_dflash ? 1 : 0)));
+  r.push_back({gdn_pool_.recurrent, kernels::gdn_state_slot_recurrent_bytes(options_.tp)});
+  r.push_back({gdn_pool_.conv, kernels::gdn_state_slot_conv_bytes(options_.tp)});
+  r.push_back({ple_state_, std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2});
+  r.push_back({mrope_delta_, sizeof(int32_t)});
+  r.push_back({mrope_rings_base_, mrope_rings_bytes_});
+  for (int i = 0; i < num_qsa_caches_; ++i) {
+    r.push_back({qsa_[std::size_t(i)].ring, 16 * 128 * 2});
+  }
+  if (options_.has_dflash && dflash_ring_bytes_ > 0) {
+    r.push_back({dflash_ring_base_, dflash_ring_bytes_});
+  }
+  return r;
+}
+
+}  // namespace qwengine::model

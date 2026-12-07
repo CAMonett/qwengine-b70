@@ -1,0 +1,26 @@
+=== GrMix (8192x256 FP8) T=1 (cold GDDR6 32 MB) ===
+  baseline_grmix        :  10.15 us/call ( 811.9 us x80, 206.6 GB/s) rel=0.00e+00
+  hoisted_sg8           :  10.70 us/call ( 856.1 us x80, 196.0 GB/s) rel=0.00e+00
+  hoisted_sg16          :  10.71 us/call ( 856.5 us x80, 195.9 GB/s) rel=0.00e+00
+  xmx_grmix_n16_k128    :  14.56 us/call (1164.4 us x80, 144.1 GB/s) rel=0.00e+00
+=== GrMix (8192x256 FP8) T=2 (cold GDDR6 32 MB) ===
+  baseline_grmix        :  11.87 us/call ( 949.2 us x80, 176.7 GB/s) rel=0.00e+00
+  hoisted_sg8           :  13.35 us/call (1068.3 us x80, 157.0 GB/s) rel=0.00e+00
+  hoisted_sg16          :  13.42 us/call (1073.8 us x80, 156.2 GB/s) rel=0.00e+00
+  xmx_grmix_n16_k128    :  14.86 us/call (1188.5 us x80, 141.2 GB/s) rel=0.00e+00
+=== GrMix (8192x256 FP8) T=3 (cold GDDR6 32 MB) ===
+  baseline_grmix        :  14.72 us/call (1177.7 us x80, 142.4 GB/s) rel=0.00e+00
+  hoisted_sg8           :  15.35 us/call (1228.1 us x80, 136.6 GB/s) rel=0.00e+00
+  xmx_grmix_n16_k128    :  14.43 us/call (1154.2 us x80, 145.4 GB/s) rel=0.00e+00
+=== GrMix (8192x256 FP8) T=4 (cold GDDR6 32 MB) ===
+  baseline_grmix        :  14.73 us/call (1178.6 us x80, 142.3 GB/s) rel=0.00e+00
+  hoisted_sg8           :  15.13 us/call (1210.0 us x80, 138.6 GB/s) rel=0.00e+00
+  xmx_grmix_n16_k128    :  12.85 us/call (1028.1 us x80, 163.2 GB/s) rel=5.25e-14
+=== GrMix (8192x256 FP8) T=6 (cold GDDR6 32 MB) ===
+  baseline_grmix        :  17.76 us/call (1420.9 us x80, 118.1 GB/s) rel=0.00e+00
+  hoisted_sg8           :  19.77 us/call (1581.8 us x80, 106.1 GB/s) rel=0.00e+00
+  xmx_grmix_n16_k128    :  13.36 us/call (1069.0 us x80, 156.9 GB/s) rel=4.55e-14
+=== GrMix (8192x256 FP8) T=8 (cold GDDR6 32 MB) ===
+  baseline_grmix        :  16.64 us/call (1331.3 us x80, 126.0 GB/s) rel=0.00e+00
+  hoisted_sg8           :  14.78 us/call (1182.2 us x80, 141.9 GB/s) rel=0.00e+00
+  xmx_grmix_n16_k128    :   6.82 us/call ( 545.5 us x80, 307.5 GB/s) rel=1.14e-07

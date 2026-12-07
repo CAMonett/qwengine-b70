@@ -1,0 +1,7 @@
+{
+    "rules": [
+        { "pattern": { "feature": "procname", "matches": "qwengine" }, "profile": [ "0x166c5e", 0 ] },
+        { "pattern": { "feature": "procname", "matches": "qwengine-serve" }, "profile": [ "0x166c5e", 0 ] },
+        { "pattern": { "feature": "procname", "matches": "qwengine-bench" }, "profile": [ "0x166c5e", 0 ] }
+    ]
+}

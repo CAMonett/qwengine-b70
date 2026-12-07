@@ -1,0 +1,147 @@
+[2026-12-06 16:09:41.746] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.30s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:09:44.275] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.53s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-06 16:09:44.335] [info] runtime ready in 5.4 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 0.08 GiB, workspace 1.10 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off
+```cpp
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+// ============================================================================
+// LRU Cache with TTL Expiration, Statistics, and Custom Allocator/Hasher
+// ============================================================================
+
+namespace lru_cache {
+
+// ---------------------------------------------------------------------------
+// Default hash combinator (used internally)
+// ---------------------------------------------------------------------------
+struct HashCombiner {
+    std::size_t operator()(std::size_t h1, std::size_t h2) const noexcept {
+        return h1 ^ (h2 * 0x9e3779b97f4a7c15ULL + 0x9e3779b9UL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Cache statistics
+// ---------------------------------------------------------------------------
+struct CacheStats {
+    std::uint64_t hits        = 0;
+    std::uint64_t misses      = 0;
+    std::uint64_t evictions   = 0;
+    std::uint64_t expirations = 0;
+    std::uint64_t puts        = 0;
+    std::uint64_t removals    = 0;
+    std::uint64_t clears      = 0;
+
+    double hit_rate() const {
+        std::uint64_t total = hits + misses;
+        return total > 0 ? static_cast<double>(hits) / static_cast<double>(total) : 0.0;
+    }
+
+    friend std::ostream& operator<<(std::ostream& os, const CacheStats& s) {
+        os << "CacheStats{hits=" << s.hits
+           << ", misses=" << s.misses
+           << ", evictions=" << s.evictions
+           << ", expirations=" << s.expirations
+           << ", puts=" << s.puts
+           << ", removals=" << s.removals
+           << ", clears=" << s.clears
+           << ", hit_rate=" << s.hit_rate() << "}";
+        return os;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Internal cache entry
+// ---------------------------------------------------------------------------
+template <typename K, typename V>
+struct Entry {
+    K key;
+    V value;
+    std::chrono::steady_clock::time_point expiry_time; // far future if no TTL
+    bool has_ttl;
+
+    Entry() : has_ttl(false) {}
+    Entry(K k, V v, std::chrono::steady_clock::time_point exp, bool ttl)
+        : key(std::move(k)), value(std::move(v)), expiry_time(exp), has_ttl(ttl) {}
+};
+
+// ---------------------------------------------------------------------------
+// LRU Cache class
+// ---------------------------------------------------------------------------
+template <
+    typename Key,
+    typename Value,
+    typename Hash     = std::hash<Key>,
+    typename KeyEqual = std::equal_to<Key>,
+    typename Allocator = std::allocator<std::pair<const Key, Value>>
+>
+class LRUCache {
+public:
+    using key_type       = Key;
+    using mapped_type    = Value;
+    using value_type     = std::pair<const Key, Value>;
+    using size_type      = std::size_t;
+    using hasher         = Hash;
+    using key_equal      = KeyEqual;
+    using allocator_type = Allocator;
+    using duration       = std::chrono::steady_clock::duration;
+    using time_point     = std::chrono::steady_clock::time_point;
+
+    // -----------------------------------------------------------------------
+    // Construction
+    // -----------------------------------------------------------------------
+    explicit LRUCache(
+        size_type capacity,
+        duration default_ttl = duration::zero(),
+        Hash hash_fn = Hash{},
+        KeyEqual eq_fn = KeyEqual{},
+        allocator_type alloc = allocator_type{}
+    ) : capacity_(capacity > 0 ? capacity : 1),
+        default_ttl_(default_ttl),
+        hash_fn_(std::move(hash_fn)),
+        eq_fn_(std::move(eq_fn)),
+        alloc_(std::move(alloc)) {}
+
+    // Non-copyable, non-movable (due to mutex)
+    LRUCache(const LRUCache&) = delete;
+    LRUCache& operator=(const LRUCache&) = delete;
+    LRUCache(LRUCache&&) = delete;
+    LRUCache& operator=(LRUCache&&) = delete;
+
+    ~LRUCache() {
+        std::lock_guard<std::shared_mutex> lock(mutex_);
+        clear_internal();
+    }
+
+    // -----------------------------------------------------------------------
+    // Get — returns std::optional<Value>
+    // -----------------------------------------------------------------------
+    std::optional<Value> get(const Key& key) {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+
+        auto it = map_.find(key);
+        if (it == map_.end()) {
+            stats_.misses++;
+            return std::nullopt;
+        }
+
+        auto& list_it = it->second;
+
+        // Check TTL expiration
+        if (list_it->has_ttl && time_point::clock::now() >= list_it->expiry_time) {
+            // Expired
+            Key expired_key = list_it->key

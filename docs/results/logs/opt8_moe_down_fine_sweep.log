@@ -1,0 +1,24 @@
+=== TP1 M=4 ===
+  c4_e1 (512w,64t)  :  70.25 us/layer (2810.0 us x40)
+  c8_e1 (256w,128t) :  70.33 us/layer (2813.4 us x40)
+  c16_e1 (128w,256t):  68.63 us/layer (2745.2 us x40)
+  c4_e2 (512w,128t) :  66.65 us/layer (2666.1 us x40)
+  c8_e2 (256w,256t) :  65.72 us/layer (2628.7 us x40)
+=== TP1 M=8 ===
+  c4_e1 (512w,64t)  :  88.89 us/layer (3555.7 us x40)
+  c8_e1 (256w,128t) :  59.13 us/layer (2365.2 us x40)
+  c16_e1 (128w,256t):  58.63 us/layer (2345.3 us x40)
+  c4_e2 (512w,128t) :  63.94 us/layer (2557.6 us x40)
+  c8_e2 (256w,256t) :  63.66 us/layer (2546.5 us x40)
+=== TP2 M=4 ===
+  c4_e1 (512w,64t)  :  21.46 us/layer ( 858.5 us x40)
+  c8_e1 (256w,128t) :  21.48 us/layer ( 859.3 us x40)
+  c16_e1 (128w,256t):  21.17 us/layer ( 846.7 us x40)
+  c4_e2 (512w,128t) :  24.32 us/layer ( 972.9 us x40)
+  c8_e2 (256w,256t) :  23.95 us/layer ( 957.8 us x40)
+=== TP2 M=8 ===
+  c4_e1 (512w,64t)  :  37.68 us/layer (1507.0 us x40)
+  c8_e1 (256w,128t) :  37.90 us/layer (1516.0 us x40)
+  c16_e1 (128w,256t):  37.41 us/layer (1496.5 us x40)
+  c4_e2 (512w,128t) :  41.78 us/layer (1671.3 us x40)
+  c8_e2 (256w,256t) :  41.44 us/layer (1657.5 us x40)

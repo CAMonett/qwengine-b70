@@ -1,0 +1,70 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "intel-bmg-g31",
+      "displayName": "Intel Arc Pro B70 / Battlemage (intel_gpu_bmg_g31) SYCL AOT release, benchmarks & tests",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-bmg",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "QWENGINE_BACKEND": "SYCL",
+        "QWENGINE_SYCL_AOT": "intel_gpu_bmg_g31",
+        "CMAKE_C_COMPILER": "icx",
+        "CMAKE_CXX_COMPILER": "icpx",
+        "QWENGINE_BUILD_TESTS": "ON",
+        "QWENGINE_BUILD_BENCH": "ON"
+      }
+    },
+    {
+      "name": "intel-bmg-g31-release",
+      "displayName": "Intel Arc Pro B70 / Battlemage (intel_gpu_bmg_g31) SYCL AOT release binaries only",
+      "inherits": "intel-bmg-g31",
+      "cacheVariables": {
+        "QWENGINE_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "intel-sycl-jit",
+      "displayName": "Generic Intel Xe / Battlemage SYCL JIT build (no ocloc AOT required)",
+      "inherits": "intel-bmg-g31",
+      "binaryDir": "${sourceDir}/build-sycl-jit",
+      "cacheVariables": {
+        "QWENGINE_SYCL_AOT": ""
+      }
+    },
+    {
+      "name": "intel-pvc",
+      "displayName": "Intel Data Center GPU Max 1100 (intel_gpu_pvc) SYCL AOT release binaries",
+      "inherits": "intel-bmg-g31",
+      "binaryDir": "${sourceDir}/build-pvc",
+      "cacheVariables": {
+        "QWENGINE_SYCL_AOT": "intel_gpu_pvc"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "intel-bmg-g31", "configurePreset": "intel-bmg-g31" },
+    { "name": "intel-bmg-g31-release", "configurePreset": "intel-bmg-g31-release" },
+    { "name": "intel-sycl-jit", "configurePreset": "intel-sycl-jit" },
+    { "name": "intel-pvc", "configurePreset": "intel-pvc" }
+  ],
+  "testPresets": [
+    {
+      "name": "intel-bmg-g31",
+      "configurePreset": "intel-bmg-g31",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "intel-sycl-jit",
+      "configurePreset": "intel-sycl-jit",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "intel-pvc",
+      "configurePreset": "intel-pvc",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

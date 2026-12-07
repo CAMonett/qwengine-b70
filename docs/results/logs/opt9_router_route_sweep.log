@@ -1,0 +1,18 @@
+=== M=1 (cold GDDR6 33.6 MB) ===
+  baseline_unfused        :  21.09 us/layer ( 843.7 us x40) idiff=0 werr=0.0e+00 lerr=0.0e+00
+  unfused_route256        :  19.67 us/layer ( 786.7 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r2(129w)          :  21.01 us/layer ( 840.3 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r4(65w)           :  19.60 us/layer ( 784.2 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r8(33w)           :  22.16 us/layer ( 886.3 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+=== M=4 (cold GDDR6 33.6 MB) ===
+  baseline_unfused        :  21.64 us/layer ( 865.8 us x40) idiff=0 werr=0.0e+00 lerr=0.0e+00
+  unfused_route256        :  18.43 us/layer ( 737.3 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r2(129w)          :  55.95 us/layer (2237.8 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r4(65w)           :  47.33 us/layer (1893.1 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r8(33w)           :  31.61 us/layer (1264.6 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+=== M=8 (cold GDDR6 33.6 MB) ===
+  baseline_unfused        :  11.14 us/layer ( 445.5 us x40) idiff=0 werr=0.0e+00 lerr=0.0e+00
+  unfused_route256        :  10.88 us/layer ( 435.3 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r2(129w)          :  52.99 us/layer (2119.7 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r4(65w)           :  52.65 us/layer (2106.1 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00
+  fused_r8(33w)           :  57.83 us/layer (2313.0 us x40) idiff=0 werr=1.5e-08 lerr=0.0e+00

@@ -1,0 +1,738 @@
+#include "model/runtime.h"
+
+#include "core/device.h"
+#include "core/model_dims.h"
+#include "core/safetensors.h"
+#include "kernels/vision/vision.h"
+#include "qwengine/types.h"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+namespace qwengine::model {
+namespace {
+
+constexpr int32_t kDefaultDraftVocab = 32768;
+
+void try_set_device_flags() {
+    const cudaError_t e = cudaSetDeviceFlags(cudaDeviceScheduleSpin | cudaDeviceMapHost);
+    if (e == cudaErrorSetOnActiveProcess) {
+        (void)cudaGetLastError();
+    } else if (e != cudaSuccess) {
+        throw std::runtime_error(std::string("cudaSetDeviceFlags failed: ") + cudaGetErrorString(e));
+    }
+}
+
+}  // namespace
+
+ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
+    if (options_.tp_size != 1 && options_.tp_size != 2) {
+        throw std::invalid_argument("tp_size must be 1 or 2");
+    }
+    if (options_.prefill_chunk < dims::kMaxStepTokens ||
+        options_.prefill_chunk % dims::kMaxStepTokens != 0) {
+        throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
+                                    std::to_string(dims::kMaxStepTokens));
+    }
+    if (options_.logit_rows < dims::kMaxStepTokens) options_.logit_rows = dims::kMaxStepTokens;
+
+    tp_size_ = options_.tp_size;
+    if (tp_size_ == 1) {
+        int cur_dev = 0;
+        CUDA_CHECK(cudaGetDevice(&cur_dev));
+        devices_[0] = cur_dev;
+        devices_[1] = cur_dev;
+    } else {
+        devices_ = options_.devices;
+        if (devices_[0] == devices_[1]) {
+            throw std::invalid_argument("TP2 requires two distinct CUDA devices");
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    config_       = ModelConfig::from_model_dir(options_.model_dir);
+    if (options_.max_context > config_.max_positions) {
+        throw std::invalid_argument("max_context exceeds model max_position_embeddings (" +
+                                    std::to_string(config_.max_positions) + ")");
+    }
+
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        try_set_device_flags();
+        int least_prio = 0, greatest_prio = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least_prio, &greatest_prio));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&stream_[std::size_t(r)], cudaStreamNonBlocking,
+                                                greatest_prio));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&bg_stream_[std::size_t(r)], cudaStreamNonBlocking,
+                                                least_prio));
+        const int aux_prio = std::min(least_prio, greatest_prio + 1);
+        CUDA_CHECK(cudaStreamCreateWithPriority(&aux_stream_[std::size_t(r)], cudaStreamNonBlocking,
+                                                aux_prio));
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+
+    const bool has_dflash = !options_.dflash_dir.empty();
+    if (has_dflash) options_.mtp = false;
+
+    try {
+        if (tp_size_ == 2) {
+            comm_ = std::make_unique<kernels::P2pComm>(devices_, options_.prefill_chunk);
+        }
+
+        SafetensorsModel sf(options_.model_dir);
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            WeightsOptions wopt;
+            wopt.dense_bf16       = options_.dense_bf16;
+            wopt.load_mtp_experts = options_.mtp;
+            wopt.read_threads     = options_.read_threads;
+            wopt.tp_size          = tp_size_;
+            wopt.tp_rank          = r;
+            weights_[std::size_t(r)] = ModelWeights::load(sf, stream_[std::size_t(r)], wopt);
+        }
+
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
+        if (options_.vision) {
+            vision_weights_ = VisionWeights::load(sf, stream_[0]);
+        }
+        if (has_dflash) {
+            dflash_weights_ =
+                DFlashWeights::load(options_.dflash_dir, stream_[0], options_.dense_bf16);
+        }
+
+        if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
+            const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(vocab_path, ec);
+            std::vector<int32_t> vocab;
+            if (!ec && (bytes == 32768 * sizeof(int32_t) || bytes == 49152 * sizeof(int32_t))) {
+                vocab.resize(bytes / sizeof(int32_t));
+                std::ifstream in(vocab_path, std::ios::binary);
+                if (!in.read(reinterpret_cast<char*>(vocab.data()), std::streamsize(bytes))) {
+                    throw StartupError("cannot read " + vocab_path.string());
+                }
+            } else {
+                // Qwen4 BPE IDs 0..N-33 are ordered by merge frequency rank; append the 32 core
+                // control/special tokens (248044..248075: <|endoftext|>, <|im_end|>, </think>,
+                // <tool_call>, etc.).
+                int32_t draft_vocab_size = kDefaultDraftVocab;
+                if (has_dflash) {
+                    if (const char* env = std::getenv("QWENGINE_DFLASH_DRAFT_VOCAB")) {
+                        const int v = std::atoi(env);
+                        if (v == 32768 || v == 49152) draft_vocab_size = v;
+                    }
+                }
+                constexpr int32_t kSpecialBase  = 248044;
+                constexpr int32_t kSpecialCount = 32;
+                const int32_t bpe_count         = draft_vocab_size - kSpecialCount;
+                vocab.resize(std::size_t(draft_vocab_size));
+                for (int32_t i = 0; i < bpe_count; ++i) vocab[std::size_t(i)] = i;
+                for (int32_t i = 0; i < kSpecialCount; ++i) {
+                    vocab[std::size_t(bpe_count + i)] = kSpecialBase + i;
+                }
+            }
+            const Fp8Weight* lm_hi = tp_size_ == 2 ? &weights_[1].lm_head() : nullptr;
+            weights_[0].build_draft_head(vocab, stream_[0], lm_hi);
+            if (has_dflash) {
+                dflash_in_draft_vocab_.assign(dims::kVocab, 0);
+                for (int32_t id : vocab) {
+                    if (id >= 0 && id < dims::kVocab) dflash_in_draft_vocab_[std::size_t(id)] = 1;
+                }
+                dflash_supp_stamp_.assign(dims::kVocab, 0);
+                dflash_supp_epoch_ = 1;
+                dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
+                    sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
+            }
+            spdlog::info("Draft head: {} draft-vocabulary rows ({:.1f} MiB){}", vocab.size(),
+                         double(vocab.size()) * dims::kHidden / double(1 << 20),
+                         has_dflash ? " + 512-token per-sequence supplement" : "");
+        }
+
+        const int32_t eos =
+            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+        ple_store_ = std::make_unique<io::PleStore>(sf, eos);
+
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            StateOptions sopt;
+            sopt.max_context = options_.max_context;
+            sopt.kv_format   = options_.kv;
+            sopt.has_mtp     = options_.mtp;
+            sopt.has_dflash  = (r == 0 && has_dflash);
+            sopt.tp          = tp_size_;
+            state_[std::size_t(r)] = std::make_unique<ModelState>(sopt);
+
+            WorkspaceOptions wsopt;
+            wsopt.max_tokens = options_.prefill_chunk;
+            wsopt.logit_rows = options_.logit_rows;
+            wsopt.max_blocks = (state_[std::size_t(r)]->capacity() + 3) / 4;
+            wsopt.dense_bf16 = options_.dense_bf16;
+            wsopt.has_dflash = (r == 0 && has_dflash);
+            wsopt.tp         = tp_size_;
+            workspace_[std::size_t(r)] = std::make_unique<WorkspaceBuffer>(wsopt);
+
+            cublas_[std::size_t(r)] = std::make_unique<kernels::CublasLtContext>();
+        }
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
+
+        const std::size_t ple_bytes =
+            std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
+        ple_buf_       = MappedHostBuffer(ple_bytes);
+        input_staging_ = std::make_unique<PinnedHostBuffer>(
+            sizeof(int32_t) * (6 * std::size_t(options_.prefill_chunk) + 64));
+    } catch (const std::exception& e) {
+        const std::string what = e.what();
+        if (what.find("out of memory") != std::string::npos ||
+            what.find("cudaMalloc") != std::string::npos) {
+            throw StartupError("not enough GPU memory for qwengine (" + what +
+                               "); stop other GPU processes or lower --ctx / --prefill-chunk");
+        }
+        throw;
+    }
+
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        ForwardContext ctx;
+        ctx.weights          = &weights_[std::size_t(r)];
+        ctx.state            = state_[std::size_t(r)].get();
+        ctx.ws               = &workspace_[std::size_t(r)]->get();
+        ctx.ple_rows         = ple_staging_device();
+        ctx.ple_weight_scale = ple_store_->weight_scale();
+        ctx.dense_bf16       = options_.dense_bf16;
+        ctx.fp8_path         = options_.fp8_path;
+        ctx.cublas           = cublas_[std::size_t(r)].get();
+        ctx.bg_stream        = bg_stream_[std::size_t(r)];
+        ctx.aux_stream       = aux_stream_[std::size_t(r)];
+        ctx.dflash           = (r == 0 && has_dflash) ? &dflash_weights_ : nullptr;
+        ctx.comm             = comm_.get();
+        ctx.tp_size          = tp_size_;
+        ctx.tp_rank          = r;
+        ctx.peer_lm_head     = (r == 0 && tp_size_ == 2) ? &weights_[1].lm_head() : nullptr;
+        forward_[std::size_t(r)] = std::make_unique<Forward>(ctx);
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+
+    reset_sequence();
+    const double secs =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("runtime ready in {:.1f} s: {}", secs, summary());
+}
+
+ModelRuntime::~ModelRuntime() {
+    for (int r = tp_size_ - 1; r >= 0; --r) {
+        const std::size_t idx = std::size_t(r);
+        if (stream_[idx]) {
+            cudaSetDevice(devices_[idx]);
+            cudaStreamSynchronize(stream_[idx]);
+            forward_[idx].reset();
+            if (bg_stream_[idx]) {
+                cudaStreamSynchronize(bg_stream_[idx]);
+                cudaStreamDestroy(bg_stream_[idx]);
+                bg_stream_[idx] = nullptr;
+            }
+            if (aux_stream_[idx]) {
+                cudaStreamSynchronize(aux_stream_[idx]);
+                cudaStreamDestroy(aux_stream_[idx]);
+                aux_stream_[idx] = nullptr;
+            }
+            cudaStreamDestroy(stream_[idx]);
+            stream_[idx] = nullptr;
+            cublas_[idx].reset();
+            workspace_[idx].reset();
+            state_[idx].reset();
+        }
+    }
+    comm_.reset();
+    cudaSetDevice(devices_[0]);
+}
+
+void ModelRuntime::reset_sequence() {
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        CUDA_CHECK(cudaStreamSynchronize(stream_[std::size_t(r)]));
+        state_[std::size_t(r)]->reset(stream_[std::size_t(r)]);
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    history_     = io::NgramHistory::start(eos);
+    position_    = 0;
+    mrope_delta_ = 0;
+    last_rows_   = 0;
+    reset_dflash_supplement();
+}
+
+void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
+    if (dflash_in_draft_vocab_.empty()) return;
+    if (++dflash_supp_epoch_ == 0) {
+        std::fill(dflash_supp_stamp_.begin(), dflash_supp_stamp_.end(), 0u);
+        dflash_supp_epoch_ = 1;
+    }
+    dflash_supp_count_     = 0;
+    dflash_supp_write_pos_ = 0;
+    dflash_supp_dirty_     = true;
+    if (!seed_tokens.empty()) note_dflash_tokens(seed_tokens);
+}
+
+void ModelRuntime::note_dflash_tokens(std::span<const int32_t> tokens) {
+    if (dflash_in_draft_vocab_.empty()) return;
+    const uint32_t ep = dflash_supp_epoch_;
+    for (const int32_t tok : tokens) {
+        if (tok < 0 || tok >= dims::kVocab) continue;
+        if (dflash_in_draft_vocab_[std::size_t(tok)]) continue;
+        if (dflash_supp_stamp_[std::size_t(tok)] == ep) continue;
+        if (dflash_supp_count_ < kernels::kDflashMaxSupplement) {
+            dflash_supp_ids_[std::size_t(dflash_supp_count_++)] = tok;
+        } else {
+            const int32_t old_tok = dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)];
+            dflash_supp_stamp_[std::size_t(old_tok)]              = 0u;
+            dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)] = tok;
+            dflash_supp_write_pos_ = (dflash_supp_write_pos_ + 1) % kernels::kDflashMaxSupplement;
+        }
+        dflash_supp_stamp_[std::size_t(tok)] = ep;
+        dflash_supp_dirty_                   = true;
+    }
+}
+
+void ModelRuntime::sync_dflash_supplement(cudaStream_t s) {
+    if (!dflash_supp_dirty_ || dflash_in_draft_vocab_.empty() || !dflash_supp_stage_) return;
+    auto* stage = static_cast<int32_t*>(dflash_supp_stage_->data());
+    stage[0]    = dflash_supp_count_;
+    if (dflash_supp_count_ > 0) {
+        std::memcpy(stage + 4, dflash_supp_ids_.data(),
+                    sizeof(int32_t) * std::size_t(dflash_supp_count_));
+        CUDA_CHECK(cudaMemcpyAsync(ws(0).dflash_supp_ids, stage + 4,
+                                   sizeof(int32_t) * std::size_t(dflash_supp_count_),
+                                   cudaMemcpyHostToDevice, s));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(ws(0).dflash_supp_count, stage, sizeof(int32_t),
+                               cudaMemcpyHostToDevice, s));
+    dflash_supp_dirty_ = false;
+}
+
+uint32_t ModelRuntime::next_seq() {
+    ++seq_;
+    if (seq_ == 0) seq_ = 1;
+    return seq_;
+}
+
+void ModelRuntime::commit(std::span<const int32_t> tokens) {
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    history_ = history_.advanced(tokens.data(), int(tokens.size()), eos);
+    position_ += int32_t(tokens.size());
+    note_dflash_tokens(tokens);
+}
+
+void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
+                           std::optional<int32_t> next_token,
+                           std::span<const ImageSpan> images) {
+    if (tokens.empty()) return;
+    if (position_ + int64_t(tokens.size()) > options_.max_context) {
+        throw std::length_error("prompt exceeds the context capacity");
+    }
+
+    // Encode any images in this prefill suffix and build exact Qwen4 3D M-RoPE coordinates.
+    std::array<DeviceBuffer, 2> vis_embeds_dev{};
+    std::vector<int32_t> mrope_pos;
+    std::vector<int32_t> rope_next_after;
+    std::vector<int32_t> visual_token_idx;
+    if (!images.empty()) {
+        if (!vision_weights_.loaded()) {
+            throw std::runtime_error("ModelRuntime::prefill: vision encoder weights are not loaded");
+        }
+        std::int32_t total_patches = 0;
+        std::int32_t total_merged  = 0;
+        int32_t prev_end           = 0;
+        std::vector<kernels::VisionGridThw> grids;
+        grids.reserve(images.size());
+        for (const auto& sp : images) {
+            if (!sp.image) throw std::invalid_argument("ImageSpan: null image");
+            if (sp.token_offset < prev_end ||
+                sp.token_offset + sp.token_count > static_cast<int32_t>(tokens.size())) {
+                throw std::invalid_argument("ImageSpan: out of range or overlapping");
+            }
+            if (sp.token_count != sp.image->num_merged_tokens()) {
+                throw std::invalid_argument("ImageSpan: token_count mismatch with image grid");
+            }
+            prev_end = sp.token_offset + sp.token_count;
+            total_patches += sp.image->num_patches();
+            total_merged += sp.token_count;
+            grids.push_back({sp.image->grid_t, sp.image->grid_h, sp.image->grid_w});
+        }
+
+        const auto vt0 = std::chrono::steady_clock::now();
+        std::vector<std::uint16_t> patches_host;
+        patches_host.reserve(static_cast<std::size_t>(total_patches) *
+                             kernels::vision_dims::kPatchDim);
+        for (const auto& sp : images) {
+            patches_host.insert(patches_host.end(), sp.image->patches_bf16.begin(),
+                                sp.image->patches_bf16.end());
+        }
+
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
+        CUDA_CHECK(cudaStreamSynchronize(stream_[0]));
+        const std::size_t patch_bytes = patches_host.size() * sizeof(std::uint16_t);
+        const std::size_t embed_bytes =
+            static_cast<std::size_t>(total_merged) * dims::kHidden * sizeof(__nv_bfloat16);
+        DeviceBuffer patches_dev(patch_bytes);
+        vis_embeds_dev[0] = DeviceBuffer(embed_bytes);
+        const std::size_t vis_ws_bytes = kernels::vision_encode_workspace_bytes(total_patches);
+        DeviceBuffer vis_ws(vis_ws_bytes);
+
+        CUDA_CHECK(cudaMemcpyAsync(patches_dev.p, patches_host.data(), patch_bytes,
+                                   cudaMemcpyHostToDevice, stream_[0]));
+        kernels::vision_encode(vision_weights_.weights(),
+                               static_cast<const __nv_bfloat16*>(patches_dev.p), grids,
+                               static_cast<__nv_bfloat16*>(vis_embeds_dev[0].p), vis_ws.p,
+                               vis_ws_bytes, stream_[0]);
+        CUDA_CHECK(cudaStreamSynchronize(stream_[0]));
+        const double vis_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vt0)
+                .count();
+        spdlog::info("vision_encode: {} image(s), {} patches -> {} visual tokens in {:.1f} ms",
+                     images.size(), total_patches, total_merged, vis_ms);
+
+        if (tp_size_ == 2) {
+            std::vector<std::uint16_t> vis_host(static_cast<std::size_t>(total_merged) *
+                                                dims::kHidden);
+            CUDA_CHECK(cudaMemcpy(vis_host.data(), vis_embeds_dev[0].p, embed_bytes,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaSetDevice(devices_[1]));
+            CUDA_CHECK(cudaStreamSynchronize(stream_[1]));
+            vis_embeds_dev[1] = DeviceBuffer(embed_bytes);
+            CUDA_CHECK(cudaMemcpyAsync(vis_embeds_dev[1].p, vis_host.data(), embed_bytes,
+                                       cudaMemcpyHostToDevice, stream_[1]));
+            CUDA_CHECK(cudaStreamSynchronize(stream_[1]));
+            CUDA_CHECK(cudaSetDevice(devices_[0]));
+        }
+
+        // Compute exact Qwen4 interleaved 3D M-RoPE coordinates and per-token post-span 1D pos.
+        mrope_pos.resize(tokens.size() * 3);
+        rope_next_after.resize(tokens.size());
+        visual_token_idx.reserve(static_cast<std::size_t>(total_merged));
+        int32_t cur_pos = position_ + mrope_delta_;
+        std::size_t img_i = 0;
+        std::size_t t = 0;
+        while (t < tokens.size()) {
+            if (img_i < images.size() && static_cast<int32_t>(t) == images[img_i].token_offset) {
+                const auto& img = *images[img_i].image;
+                const int32_t gt = img.grid_t;
+                const int32_t llm_h = img.grid_h / kernels::vision_dims::kSpatialMerge;
+                const int32_t llm_w = img.grid_w / kernels::vision_dims::kSpatialMerge;
+                const int32_t next_after = cur_pos + std::max({gt, llm_h, llm_w});
+                std::size_t k = 0;
+                for (int32_t it = 0; it < gt; ++it) {
+                    for (int32_t ih = 0; ih < llm_h; ++ih) {
+                        for (int32_t iw = 0; iw < llm_w; ++iw) {
+                            const std::size_t idx = t + k;
+                            mrope_pos[idx * 3 + 0] = cur_pos + it;
+                            mrope_pos[idx * 3 + 1] = cur_pos + ih;
+                            mrope_pos[idx * 3 + 2] = cur_pos + iw;
+                            rope_next_after[idx]   = next_after;
+                            visual_token_idx.push_back(static_cast<int32_t>(idx));
+                            ++k;
+                        }
+                    }
+                }
+                cur_pos = next_after;
+                t += k;
+                ++img_i;
+            } else {
+                mrope_pos[t * 3 + 0] = cur_pos;
+                mrope_pos[t * 3 + 1] = cur_pos;
+                mrope_pos[t * 3 + 2] = cur_pos;
+                ++cur_pos;
+                rope_next_after[t] = cur_pos;
+                ++t;
+            }
+        }
+    }
+
+    note_dflash_tokens(tokens);
+    std::size_t done = 0;
+    std::size_t vis_cursor = 0;
+    std::vector<int32_t> chunk_vis_indices;
+    while (done < tokens.size()) {
+        int32_t T =
+            int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
+        // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
+        if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
+        const bool last     = done + std::size_t(T) == tokens.size();
+        const bool has_next = !last || next_token.has_value();
+        const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
+
+        ChunkVisual cv{};
+        const ChunkVisual* cv_ptr = nullptr;
+        if (!images.empty()) {
+            chunk_vis_indices.clear();
+            const std::size_t vis_start = vis_cursor;
+            const int32_t chunk_end = static_cast<int32_t>(done) + T;
+            while (vis_cursor < visual_token_idx.size() &&
+                   visual_token_idx[vis_cursor] < chunk_end) {
+                chunk_vis_indices.push_back(visual_token_idx[vis_cursor] -
+                                            static_cast<int32_t>(done));
+                ++vis_cursor;
+            }
+            cv.mrope_positions = mrope_pos.data() + done * 3;
+            cv.visual_indices  = chunk_vis_indices.data();
+            cv.num_visual      = static_cast<int32_t>(chunk_vis_indices.size());
+            if (cv.num_visual > 0) {
+                for (int r = 0; r < tp_size_; ++r) {
+                    cv.visual_embeds[std::size_t(r)] =
+                        static_cast<const __nv_bfloat16*>(vis_embeds_dev[std::size_t(r)].p) +
+                        vis_start * dims::kHidden;
+                }
+            }
+            cv.end_mrope_delta    = rope_next_after[done + std::size_t(T) - 1] - (position_ + T);
+            cv.update_mrope_delta = true;
+            cv_ptr                = &cv;
+        }
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, cv_ptr);
+        done += std::size_t(T);
+    }
+}
+
+void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
+                                 const PrefillHooks* hooks, const ChunkVisual* visual) {
+    const int32_t p0 = position_;
+    auto sync_all    = [&] {
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            CUDA_CHECK(cudaStreamSynchronize(stream_[std::size_t(r)]));
+        }
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
+    };
+
+    auto* stage = static_cast<int32_t*>(input_staging_->data());
+    sync_all();
+    std::memcpy(stage, tokens, sizeof(int32_t) * std::size_t(T));
+    stage[T]     = has_next ? next : 0;
+    int32_t* pos = stage + T + 1;
+    for (int32_t t = 0; t < T; ++t) pos[t] = p0 + t;
+
+    int32_t* mrope_stage = pos + T;
+    int32_t* vis_idx_stage = mrope_stage + 3 * T;
+    if (visual != nullptr && visual->mrope_positions != nullptr) {
+        std::memcpy(mrope_stage, visual->mrope_positions,
+                    sizeof(int32_t) * std::size_t(T) * 3);
+        if (visual->num_visual > 0) {
+            std::memcpy(vis_idx_stage, visual->visual_indices,
+                        sizeof(int32_t) * std::size_t(visual->num_visual));
+        }
+    }
+
+    // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
+    ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+
+    std::array<StepIo, 2> io{};
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        Workspace& w = ws(r);
+        CUDA_CHECK(cudaMemcpyAsync(w.tokens, stage, sizeof(int32_t) * std::size_t(T + 1),
+                                   cudaMemcpyHostToDevice, stream_[std::size_t(r)]));
+        CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(T),
+                                   cudaMemcpyHostToDevice, stream_[std::size_t(r)]));
+        io[std::size_t(r)].T             = T;
+        io[std::size_t(r)].tokens        = w.tokens;
+        io[std::size_t(r)].positions     = w.positions;
+        io[std::size_t(r)].pass          = Pass::Prefill;
+        io[std::size_t(r)].last_position = p0 + T - 1;
+        if (visual != nullptr && visual->mrope_positions != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(w.mrope_positions, mrope_stage,
+                                       sizeof(int32_t) * std::size_t(T) * 3,
+                                       cudaMemcpyHostToDevice, stream_[std::size_t(r)]));
+            io[std::size_t(r)].mrope_positions = w.mrope_positions;
+            if (visual->num_visual > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(w.visual_indices, vis_idx_stage,
+                                           sizeof(int32_t) * std::size_t(visual->num_visual),
+                                           cudaMemcpyHostToDevice, stream_[std::size_t(r)]));
+                io[std::size_t(r)].visual_embeds  = visual->visual_embeds[std::size_t(r)];
+                io[std::size_t(r)].visual_indices = w.visual_indices;
+                io[std::size_t(r)].num_visual     = visual->num_visual;
+            }
+        }
+        forward_[std::size_t(r)]->embed(io[std::size_t(r)], stream_[std::size_t(r)]);
+    }
+    if (hooks && hooks->after_layer) {
+        sync_all();
+        hooks->after_layer(-1, p0, T);
+    }
+    for (int32_t l = 0; l < dims::kLayers; ++l) {
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            forward_[std::size_t(r)]->layer_attn(l, io[std::size_t(r)], stream_[std::size_t(r)]);
+        }
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            forward_[std::size_t(r)]->layer_moe(l, io[std::size_t(r)], stream_[std::size_t(r)]);
+        }
+        if (hooks && hooks->after_layer) {
+            sync_all();
+            hooks->after_layer(l, p0, T);
+        }
+    }
+    if (hooks && hooks->on_logits) {
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            Workspace& w = ws(r);
+            forward_[std::size_t(r)]->final_mixer(weights_[std::size_t(r)].mixer(), w.X, T, w.mix,
+                                                  stream_[std::size_t(r)]);
+        }
+        for (int32_t r0 = 0; r0 < T; r0 += options_.logit_rows) {
+            const int32_t rows = std::min(options_.logit_rows, T - r0);
+            if (tp_size_ == 1) {
+                CUDA_CHECK(cudaSetDevice(devices_[0]));
+                Workspace& w0 = ws(0);
+                forward_[0]->lm_head(w0.mix + std::size_t(r0) * dims::kHidden, rows, w0.logits,
+                                     stream_[0]);
+                CUDA_CHECK(cudaStreamSynchronize(stream_[0]));
+                hooks->on_logits(p0 + r0, rows, w0.logits);
+            } else {
+                const int32_t half = dims::kVocab / 2;
+                Workspace& w0      = ws(0);
+                Workspace& w1      = ws(1);
+                CUDA_CHECK(cudaSetDevice(devices_[0]));
+                float* lo_out = (rows == 1) ? w0.logits : w0.logits_shard;
+                forward_[0]->lm_head(w0.mix + std::size_t(r0) * dims::kHidden, rows, lo_out,
+                                     stream_[0]);
+                CUDA_CHECK(cudaSetDevice(devices_[1]));
+                forward_[1]->lm_head(w1.mix + std::size_t(r0) * dims::kHidden, rows,
+                                     w1.logits_shard, stream_[1]);
+                comm_->gather_logits_hi_f32(1, rows, half, half, dims::kVocab, w1.logits_shard,
+                                            w0.logits, stream_[1]);
+                CUDA_CHECK(cudaSetDevice(devices_[0]));
+                comm_->gather_logits_hi_f32(0, rows, half, half, dims::kVocab,
+                                            rows == 1 ? nullptr : w0.logits_shard, w0.logits,
+                                            stream_[0]);
+                sync_all();
+                hooks->on_logits(p0 + r0, rows, w0.logits);
+            }
+        }
+    }
+    if (options_.mtp) {
+        const int32_t cols = has_next ? T : T - 1;
+        if (cols > 0) {
+            for (int r = 0; r < tp_size_; ++r) {
+                CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+                Workspace& w      = ws(r);
+                StepIo mio        = io[std::size_t(r)];
+                mio.T             = cols;
+                mio.tokens        = w.tokens + 1;
+                mio.last_position = p0 + cols - 1;
+                forward_[std::size_t(r)]->mtp_layer_prefill(w.X, mio, stream_[std::size_t(r)]);
+            }
+        }
+    }
+    if (dflash_weights_.loaded()) {
+        CUDA_CHECK(cudaSetDevice(devices_[0]));
+        forward_[0]->dflash_context_materialize(T, nullptr, nullptr, p0, stream_[0]);
+    }
+    if (visual != nullptr && visual->update_mrope_delta) {
+        mrope_delta_ = visual->end_mrope_delta;
+        for (int r = 0; r < tp_size_; ++r) {
+            CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+            CUDA_CHECK(cudaMemcpyAsync(state_[std::size_t(r)]->mrope_delta(), &mrope_delta_,
+                                       sizeof(int32_t), cudaMemcpyHostToDevice,
+                                       stream_[std::size_t(r)]));
+        }
+    }
+    sync_all();
+
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    history_   = history_.advanced(tokens, T, eos);
+    position_ += T;
+    last_rows_ = T;
+    if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
+}
+
+std::size_t ModelRuntime::snapshot_bytes() const {
+    std::size_t total = 0;
+    for (int r = 0; r < tp_size_; ++r) {
+        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions()) {
+            total += (reg.bytes + 255) / 256 * 256;
+        }
+    }
+    return total;
+}
+
+void ModelRuntime::snapshot_to(void* host) const {
+    auto* dst = static_cast<unsigned char*>(host);
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        cudaStream_t s = stream_[std::size_t(r)];
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions()) {
+            CUDA_CHECK(cudaMemcpyAsync(dst, reg.data, reg.bytes, cudaMemcpyDeviceToHost, s));
+            dst += (reg.bytes + 255) / 256 * 256;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+}
+
+void ModelRuntime::restore_from(const void* host, int32_t position,
+                                const io::NgramHistory& history) {
+    if (position < 0 || position > options_.max_context) {
+        throw std::out_of_range("snapshot position");
+    }
+    const auto* src = static_cast<const unsigned char*>(host);
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        cudaStream_t s = stream_[std::size_t(r)];
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions()) {
+            CUDA_CHECK(cudaMemcpyAsync(reg.data, src, reg.bytes, cudaMemcpyHostToDevice, s));
+            if (r == 0 && reg.data == state_[0]->mrope_delta()) {
+                std::memcpy(&mrope_delta_, src, sizeof(int32_t));
+            }
+            src += (reg.bytes + 255) / 256 * 256;
+        }
+        const kernels::GdnStepControl control{0, 0, 0, 0};
+        CUDA_CHECK(cudaMemcpyAsync(state_[std::size_t(r)]->gdn_control(), &control, sizeof(control),
+                                   cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+    position_  = position;
+    history_   = history;
+    last_rows_ = 0;
+}
+
+std::string ModelRuntime::summary() const {
+    constexpr double kGiB = double(1ull << 30);
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(2);
+    if (tp_size_ == 2) {
+        o << "tp 2 (gpus " << devices_[0] << "," << devices_[1] << "), per-gpu: ";
+    }
+    o << "dense " << double(weights_[0].dense_vram_bytes()) / kGiB << " GiB, "
+      << "NVFP4 experts " << double(weights_[0].experts_vram_bytes()) / kGiB << " GiB, "
+      << "state " << double(state_[0]->bytes()) / kGiB << " GiB, "
+      << "workspace " << double(workspace_[0]->bytes()) / kGiB << " GiB, "
+      << "PLE mmap " << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+      << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
+      << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
+          : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
+                                                      : "bf16")
+      << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
+      << ", mtp " << (options_.mtp ? "on" : "off");
+    if (dflash_weights_.loaded()) {
+        o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (vision_weights_.loaded()) {
+        o << ", vision " << double(vision_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    return o.str();
+}
+
+}  // namespace qwengine::model

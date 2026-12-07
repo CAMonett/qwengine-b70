@@ -1,0 +1,35 @@
+=== T=1 (warm clocks, cold GDDR6 32 MB) ===
+  T=1 baseline_unfused      :  18.06 us/call (1444.6 us x80, 123.2 GB/s) rel=0.00e+00
+  T=1 stream_outer_r1(256w) :  17.91 us/call (1432.6 us x80, 124.2 GB/s) rel=0.00e+00
+  T=1 stream_outer_r2(128w) :  15.36 us/call (1229.0 us x80, 144.8 GB/s) rel=0.00e+00
+  T=1 stream_outer_r4(64w)  :  10.79 us/call ( 863.4 us x80, 206.2 GB/s) rel=0.00e+00
+  T=1 stream_outer_r8(32w)  :  13.31 us/call (1064.9 us x80, 167.2 GB/s) rel=0.00e+00
+  T=1 stream_outer_r16(16w) :  20.15 us/call (1611.8 us x80, 110.4 GB/s) rel=0.00e+00
+=== T=2 (warm clocks, cold GDDR6 32 MB) ===
+  T=2 baseline_unfused      :  20.59 us/call (1647.5 us x80, 108.0 GB/s) rel=0.00e+00
+  T=2 stream_outer_r1(256w) :  23.85 us/call (1908.3 us x80,  93.3 GB/s) rel=0.00e+00
+  T=2 stream_outer_r2(128w) :  19.33 us/call (1546.1 us x80, 115.1 GB/s) rel=0.00e+00
+  T=2 stream_outer_r4(64w)  :  16.82 us/call (1345.9 us x80, 132.3 GB/s) rel=0.00e+00
+  T=2 stream_outer_r8(32w)  :  12.91 us/call (1032.9 us x80, 172.3 GB/s) rel=0.00e+00
+  T=2 stream_outer_r16(16w) :  17.94 us/call (1434.9 us x80, 124.0 GB/s) rel=0.00e+00
+=== T=3 (warm clocks, cold GDDR6 32 MB) ===
+  T=3 baseline_unfused      :  16.13 us/call (1290.5 us x80, 137.9 GB/s) rel=0.00e+00
+  T=3 stream_outer_r1(256w) :  17.26 us/call (1380.6 us x80, 128.9 GB/s) rel=0.00e+00
+  T=3 stream_outer_r2(128w) :  13.51 us/call (1080.8 us x80, 164.7 GB/s) rel=0.00e+00
+  T=3 stream_outer_r4(64w)  :  10.88 us/call ( 870.8 us x80, 204.4 GB/s) rel=0.00e+00
+  T=3 stream_outer_r8(32w)  :   8.52 us/call ( 681.9 us x80, 261.0 GB/s) rel=0.00e+00
+  T=3 stream_outer_r16(16w) :  10.83 us/call ( 866.3 us x80, 205.5 GB/s) rel=0.00e+00
+=== T=4 (warm clocks, cold GDDR6 32 MB) ===
+  T=4 baseline_unfused      :  11.75 us/call ( 939.8 us x80, 189.4 GB/s) rel=0.00e+00
+  T=4 stream_outer_r1(256w) :  21.52 us/call (1722.0 us x80, 103.4 GB/s) rel=0.00e+00
+  T=4 stream_outer_r2(128w) :  16.69 us/call (1335.2 us x80, 133.3 GB/s) rel=0.00e+00
+  T=4 stream_outer_r4(64w)  :  14.07 us/call (1125.7 us x80, 158.1 GB/s) rel=0.00e+00
+  T=4 stream_outer_r8(32w)  :  12.61 us/call (1008.5 us x80, 176.5 GB/s) rel=0.00e+00
+  T=4 stream_outer_r16(16w) :  11.11 us/call ( 888.9 us x80, 200.3 GB/s) rel=0.00e+00
+=== T=8 (warm clocks, cold GDDR6 32 MB) ===
+  T=8 baseline_unfused      :  16.49 us/call (1319.2 us x80, 134.9 GB/s) rel=0.00e+00
+  T=8 stream_outer_r1(256w) :  42.28 us/call (3382.7 us x80,  52.6 GB/s) rel=0.00e+00
+  T=8 stream_outer_r2(128w) :  29.70 us/call (2375.7 us x80,  74.9 GB/s) rel=0.00e+00
+  T=8 stream_outer_r4(64w)  :  24.75 us/call (1979.7 us x80,  89.9 GB/s) rel=0.00e+00
+  T=8 stream_outer_r8(32w)  :  21.59 us/call (1727.5 us x80, 103.0 GB/s) rel=0.00e+00
+  T=8 stream_outer_r16(16w) :  19.84 us/call (1586.8 us x80, 112.2 GB/s) rel=0.00e+00

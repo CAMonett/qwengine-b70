@@ -1,0 +1,36 @@
+=== T=1 ===
+  T=1 baseline_unfused      :  18.04 us/call (1443.1 us x80, 123.3 GB/s) rel=0.00e+00
+  T=1 t128_r2(128w)         :  14.60 us/call (1167.9 us x80, 152.4 GB/s) rel=0.00e+00
+  T=1 t128_r4(64w)          :  20.68 us/call (1654.5 us x80, 107.6 GB/s) rel=0.00e+00
+  T=1 t128_r6(43w)          :  26.20 us/call (2096.0 us x80,  84.9 GB/s) rel=0.00e+00
+  T=1 t128_r8(32w)          :  34.40 us/call (2752.0 us x80,  64.7 GB/s) rel=0.00e+00
+  T=1 t64_r2(128w)          :  18.86 us/call (1509.0 us x80, 118.0 GB/s) rel=0.00e+00
+  T=1 t64_r4(64w)           :  29.85 us/call (2387.8 us x80,  74.5 GB/s) rel=0.00e+00
+  T=1 t64_r8(32w)           :  54.67 us/call (4373.3 us x80,  40.7 GB/s) rel=0.00e+00
+=== T=2 ===
+  T=2 baseline_unfused      :  10.56 us/call ( 844.4 us x80, 210.8 GB/s) rel=0.00e+00
+  T=2 t128_r2(128w)         :  12.24 us/call ( 979.2 us x80, 181.8 GB/s) rel=0.00e+00
+  T=2 t128_r4(64w)          :  10.80 us/call ( 863.7 us x80, 206.1 GB/s) rel=0.00e+00
+  T=2 t128_r6(43w)          :  13.15 us/call (1051.7 us x80, 169.2 GB/s) rel=0.00e+00
+  T=2 t128_r8(32w)          :  17.47 us/call (1397.2 us x80, 127.4 GB/s) rel=0.00e+00
+  T=2 t64_r2(128w)          :  12.60 us/call (1008.1 us x80, 176.6 GB/s) rel=0.00e+00
+  T=2 t64_r4(64w)           :  17.36 us/call (1388.7 us x80, 128.2 GB/s) rel=0.00e+00
+  T=2 t64_r8(32w)           :  31.49 us/call (2519.0 us x80,  70.7 GB/s) rel=0.00e+00
+=== T=3 ===
+  T=3 baseline_unfused      :  11.48 us/call ( 918.4 us x80, 193.8 GB/s) rel=0.00e+00
+  T=3 t128_r2(128w)         :  13.82 us/call (1105.5 us x80, 161.0 GB/s) rel=0.00e+00
+  T=3 t128_r4(64w)          :  11.74 us/call ( 939.2 us x80, 189.5 GB/s) rel=0.00e+00
+  T=3 t128_r6(43w)          :  13.82 us/call (1105.3 us x80, 161.0 GB/s) rel=0.00e+00
+  T=3 t128_r8(32w)          :  17.77 us/call (1421.5 us x80, 125.2 GB/s) rel=0.00e+00
+  T=3 t64_r2(128w)          :  14.86 us/call (1188.9 us x80, 149.7 GB/s) rel=0.00e+00
+  T=3 t64_r4(64w)           :  17.90 us/call (1432.3 us x80, 124.3 GB/s) rel=0.00e+00
+  T=3 t64_r8(32w)           :  31.54 us/call (2523.0 us x80,  70.6 GB/s) rel=0.00e+00
+=== T=4 ===
+  T=4 baseline_unfused      :  11.78 us/call ( 942.8 us x80, 188.8 GB/s) rel=0.00e+00
+  T=4 t128_r2(128w)         :  17.46 us/call (1397.1 us x80, 127.4 GB/s) rel=0.00e+00
+  T=4 t128_r4(64w)          :  16.05 us/call (1284.2 us x80, 138.6 GB/s) rel=0.00e+00
+  T=4 t128_r6(43w)          :  14.57 us/call (1165.4 us x80, 152.7 GB/s) rel=0.00e+00
+  T=4 t128_r8(32w)          :  18.02 us/call (1441.3 us x80, 123.5 GB/s) rel=0.00e+00
+  T=4 t64_r2(128w)          :  23.93 us/call (1914.3 us x80,  93.0 GB/s) rel=0.00e+00
+  T=4 t64_r4(64w)           :  18.38 us/call (1470.0 us x80, 121.1 GB/s) rel=0.00e+00
+  T=4 t64_r8(32w)           :  31.71 us/call (2537.1 us x80,  70.2 GB/s) rel=0.00e+00

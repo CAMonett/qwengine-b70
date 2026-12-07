@@ -1,0 +1,1 @@
+CUDA-graph T=1 decode: 7502.95 us/step (133.28 tok/s)

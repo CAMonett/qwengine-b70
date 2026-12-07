@@ -1,0 +1,583 @@
+#!/usr/bin/env bash
+# qwengine (Arc Pro B70): run Qwen4-35B-A3B NVFP4 as an OpenAI-compatible server on Intel Arc Pro B70.
+# Run `qwengine help` for usage.
+set -euo pipefail
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+ROOT="$(cd -- "$(dirname -- "$SELF")/.." && pwd -P)"
+UNIT="${QWENGINE_UNIT:-qwengine-b70-serve}"
+CONFIG="${QWENGINE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/qwengine-b70/env}"
+RUN="$ROOT/.run"
+NOTIFY=0
+MODE=systemd
+
+# Prefer the Intel Arc Pro B70 AOT build (build-bmg/), falling back to other build dirs if present.
+if [[ -x "$ROOT/build-bmg/apps/qwengine-serve" ]]; then
+  BUILD="$ROOT/build-bmg"
+elif [[ -x "$ROOT/build-pvc/apps/qwengine-serve" ]]; then
+  BUILD="$ROOT/build-pvc"
+elif [[ -x "$ROOT/build-install/apps/qwengine-serve" ]]; then
+  BUILD="$ROOT/build-install"
+else
+  BUILD="$ROOT/build"
+fi
+SERVER="$BUILD/apps/qwengine-serve"
+PROFILE="$BUILD/profile.env"
+
+usage() {
+  cat <<HELP
+Usage: $(basename -- "$0") <command> [arguments]
+
+Commands
+  serve [args...]   Run the server in the foreground (Ctrl-C stops it). Extra arguments are passed
+                    to qwengine-serve after the profile, so later flags win (e.g. --tp 1 --ctx 65536).
+  start [args...]   Start the server in the background as the systemd user unit $UNIT (or, without
+                    a systemd user session, as a nohup process logging to .run/qwengine.log), wait
+                    until /health answers, then print the API URL and model id.
+  stop              Stop the server and wait until the port is free.
+  restart [args...] Stop and start the server.
+  status            Server state, /health, /v1/models and Intel GPU list. Exit 0 ready, 1 starting, 3 stopped.
+  logs [-f]         Server log (journalctl --user -u $UNIT, or .run/qwengine.log); -f follows it.
+  prewarm           Sequentially prewarm the active model's 19.07 GiB PLE table into host RAM cache.
+  build             Configure & rebuild build-bmg/ (bash setup.sh --build).
+  test              Run the 6-suite B70 GPU ctest suite (bash setup.sh --test).
+  help              This text.
+
+Settings: environment variables, or shell assignments in $CONFIG (the environment wins).
+  QWENGINE_MODELS_ROOT    base folder for Qwen4 checkpoints (default \$HOME/models/qwengine)
+  QWENGINE_MODEL_DIR      model folder (default \$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-nvfp4)
+  QWENGINE_MODEL_ID       served OpenAI model id (default qwen4-35b-a3b)
+  QWENGINE_DFLASH_DIR     DFlash2 draft checkpoint folder (default \$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-dflash2 if present; set to "none" to disable)
+  QWENGINE_TP             tensor parallelism: 1 or 2 (default: auto 2 if >=2 Intel GPUs, else 1)
+  QWENGINE_DEVICES        device pair for --tp 2 (default 0,1)
+  QWENGINE_DEVICE         device index for --tp 1 (default 0)
+  HOST, PORT              bind address (default 127.0.0.1, 8002)
+  QWENGINE_CTX            context length in tokens (default 131072)
+  QWENGINE_PREFILL_CHUNK  prefill chunk tokens (default 4096)
+  QWENGINE_SNAPSHOTS      pinned host-RAM prefix snapshot slots (default 4)
+  QWENGINE_EXTRA_ARGS     extra server flags, split on whitespace (e.g. "--kv k8v4 --no-thinking")
+  QWENGINE_START_TIMEOUT  seconds start waits for /health (default 180)
+  QWENGINE_PREWARM_PLE    prewarm 19.07 GiB PLE table into RAM: auto (default), sync, bg, or off
+  QW_SYCL_GRAPH           optional override: 1=force SYCL graphs, 0=force eager (default: eager TP1, graphs TP2)
+  ONEAPI_ROOT             Intel oneAPI install prefix (default /opt/intel/oneapi)
+  ONEAPI_SETVARS          path to Intel oneAPI setvars.sh (default \$ONEAPI_ROOT/setvars.sh)
+Relative paths are relative to \$ROOT ($ROOT).
+
+The API has no authentication by default; keep it on loopback.
+Endpoints: http://HOST:PORT/v1/chat/completions, /v1/models, /health.
+HELP
+}
+
+say() { printf '%s\n' "$*"; }
+
+display_path() {
+  local p="$1"
+  if [[ -n "${HOME:-}" && "$HOME" != "/" ]]; then
+    local h="${HOME%/}"
+    if [[ "$p" == "$h" ]]; then
+      printf '~'
+      return
+    elif [[ "$p" == "$h/"* ]]; then
+      printf '~/%s' "${p#"$h/"}"
+      return
+    fi
+  fi
+  printf '%s' "$p"
+}
+
+notify() {
+  if (( NOTIFY )) && command -v notify-send >/dev/null 2>&1; then
+    timeout 5 notify-send -a qwengine-b70 -u "$1" "$2" "$3" >/dev/null 2>&1 || true
+  fi
+}
+
+die() {
+  printf 'qwengine-b70: %s\n' "$*" >&2
+  notify critical "Qwen4 qwengine (B70)" "$*"
+  exit 1
+}
+
+case "${1:-help}" in
+  help|-h|--help) usage; exit 0 ;;
+  build)
+    shift
+    exec bash "$ROOT/setup.sh" --build "$@"
+    ;;
+  test)
+    shift
+    exec bash "$ROOT/setup.sh" --test "$@"
+    ;;
+esac
+
+# ---- settings: config file, then the environment on top ----------------------------------------------
+VARS=(QWENGINE_MODELS_ROOT QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE QW_SYCL_GRAPH ONEAPI_ROOT ONEAPI_SETVARS)
+declare -A explicit=()
+for name in "${VARS[@]}"; do
+  if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
+done
+if [[ -r "$CONFIG" ]]; then
+  set +u
+  # shellcheck source=/dev/null
+  source "$CONFIG"
+  set -u
+fi
+for name in "${!explicit[@]}"; do printf -v "$name" '%s' "${explicit[$name]}"; done
+
+[[ -x "$SERVER" ]] \
+  || die "qwengine-serve is not built ($SERVER). Run: bash $ROOT/setup.sh --build"
+
+detect_intel_gpu_count() {
+  local n=0 card
+  for card in /sys/class/drm/card[0-9]; do
+    [[ -r "$card/device/vendor" ]] || continue
+    if [[ "$(<"$card/device/vendor")" == "0x8086" ]]; then
+      (( n += 1 ))
+    fi
+  done
+  say "$n"
+}
+
+profile_host='127.0.0.1'
+profile_port='8002'
+profile_ctx='131072'
+profile_prefill_chunk='4096'
+profile_snapshots='4'
+profile_model_id='qwen4-35b-a3b'
+profile_flags=(--kv k8v8 --spec auto --default-max-tokens 8192)
+profile_required=(config.json generation_config.json model.safetensors.index.json tokenizer-compat/tokenizer.json tokenizer-compat/tokenizer_config.json tokenizer-compat/chat_template.jinja)
+if [[ -r "$PROFILE" ]]; then
+  # shellcheck source=/dev/null
+  source "$PROFILE"
+fi
+
+absolute() { if [[ -z "$1" || "$1" == /* ]]; then say "$1"; else say "$ROOT/$1"; fi; }
+
+QWENGINE_MODELS_ROOT="${QWENGINE_MODELS_ROOT:-$HOME/models/qwengine}"
+ONEAPI_ROOT="${ONEAPI_ROOT:-/opt/intel/oneapi}"
+ONEAPI_SETVARS="${ONEAPI_SETVARS:-$ONEAPI_ROOT/setvars.sh}"
+
+default_model_dir() {
+  if [[ -d "$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-nvfp4" ]]; then
+    say "$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-nvfp4"
+  elif [[ -d "$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-nvfp4-abliterated" ]]; then
+    say "$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-nvfp4-abliterated"
+  elif [[ -d "$ROOT/models/Qwen4-35B-A3B-NVFP4-Abliterated" ]]; then
+    say "$ROOT/models/Qwen4-35B-A3B-NVFP4-Abliterated"
+  else
+    say "$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-nvfp4"
+  fi
+}
+
+default_dflash_dir() {
+  if [[ -f "$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-dflash2/config.json" ]]; then
+    say "$QWENGINE_MODELS_ROOT/qwen4-35b-a3b-dflash2"
+  elif [[ -f "$QWENGINE_MODEL_DIR/dflash2/config.json" ]]; then
+    say "$QWENGINE_MODEL_DIR/dflash2"
+  fi
+}
+
+HOST="${HOST:-$profile_host}"
+PORT="${PORT:-$profile_port}"
+QWENGINE_CTX="${QWENGINE_CTX:-$profile_ctx}"
+QWENGINE_PREFILL_CHUNK="${QWENGINE_PREFILL_CHUNK:-$profile_prefill_chunk}"
+QWENGINE_SNAPSHOTS="${QWENGINE_SNAPSHOTS:-$profile_snapshots}"
+QWENGINE_MODEL_DIR="$(absolute "${QWENGINE_MODEL_DIR:-$(default_model_dir)}")"
+QWENGINE_MODEL_ID="${QWENGINE_MODEL_ID:-$profile_model_id}"
+if [[ "${QWENGINE_DFLASH_DIR-}" == "none" ]]; then
+  QWENGINE_DFLASH_DIR=""
+elif [[ -n "${QWENGINE_DFLASH_DIR-}" ]]; then
+  QWENGINE_DFLASH_DIR="$(absolute "$QWENGINE_DFLASH_DIR")"
+else
+  QWENGINE_DFLASH_DIR="$(default_dflash_dir)"
+fi
+if [[ -z "${QWENGINE_TP:-}" ]]; then
+  if (( $(detect_intel_gpu_count) >= 2 )); then
+    QWENGINE_TP=2
+  else
+    QWENGINE_TP=1
+  fi
+fi
+QWENGINE_DEVICES="${QWENGINE_DEVICES:-0,1}"
+QWENGINE_DEVICE="${QWENGINE_DEVICE:-0}"
+QWENGINE_EXTRA_ARGS="${QWENGINE_EXTRA_ARGS-}"
+QWENGINE_START_TIMEOUT="${QWENGINE_START_TIMEOUT:-180}"
+QWENGINE_PREWARM_PLE="${QWENGINE_PREWARM_PLE:-auto}"
+export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE
+
+# ---- helpers --------------------------------------------------------------------------------------
+set_endpoint() {
+  case "$HOST" in
+    0.0.0.0|'') PROBE=127.0.0.1 URL_HOST=127.0.0.1 ;;
+    ::|'[::]') PROBE=::1 URL_HOST='[::1]' ;;
+    \[*\]) PROBE="${HOST:1:-1}" URL_HOST="$HOST" ;;
+    *:*) PROBE="$HOST" URL_HOST="[$HOST]" ;;
+    *) PROBE="$HOST" URL_HOST="$HOST" ;;
+  esac
+  BASE="http://$URL_HOST:$PORT"
+}
+
+apply_endpoint_overrides() {
+  local extra=()
+  if [[ -n "$QWENGINE_EXTRA_ARGS" ]]; then
+    read -r -a extra <<< "$QWENGINE_EXTRA_ARGS"
+  fi
+  local all=("${extra[@]}" "$@")
+  local i=0 n=${#all[@]}
+  while (( i < n )); do
+    case "${all[i]}" in
+      --host)
+        if (( i + 1 < n )); then HOST="${all[i+1]}"; (( i += 2 )); continue; fi ;;
+      --host=*)
+        HOST="${all[i]#--host=}" ;;
+      --port)
+        if (( i + 1 < n )); then PORT="${all[i+1]}"; (( i += 2 )); continue; fi ;;
+      --port=*)
+        PORT="${all[i]#--port=}" ;;
+    esac
+    (( i += 1 ))
+  done
+  set_endpoint
+}
+
+load_active_endpoint() {
+  if [[ -r "$RUN/endpoint.env" ]] && is_running; then
+    local ACTIVE_HOST="" ACTIVE_PORT=""
+    # shellcheck source=/dev/null
+    source "$RUN/endpoint.env"
+    if [[ ! -v explicit[HOST] && -n "$ACTIVE_HOST" ]]; then HOST="$ACTIVE_HOST"; fi
+    if [[ ! -v explicit[PORT] && -n "$ACTIVE_PORT" ]]; then PORT="$ACTIVE_PORT"; fi
+    set_endpoint
+  fi
+}
+
+set_endpoint
+
+http_get() { curl -fsS --max-time 3 "$BASE$1" 2>/dev/null; }
+port_open() { timeout 2 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$PROBE" "$PORT" 2>/dev/null; }
+
+json_field() {
+  local re="\"$1\":(\"([^\"]*)\"|[^,}]*)"
+  [[ "$2" =~ $re ]] || return 0
+  if [[ "${BASH_REMATCH[1]}" == \"* ]]; then say "${BASH_REMATCH[2]}"; else say "${BASH_REMATCH[1]}"; fi
+}
+
+have_systemd() { command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; }
+unit_state() { systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null || true; }
+unit_running() { have_systemd && [[ "$(unit_state)" =~ ^(active|activating|reloading|deactivating)$ ]]; }
+
+fallback_pid() {
+  local pid
+  [[ -r "$RUN/qwengine.pid" ]] || return 1
+  pid="$(<"$RUN/qwengine.pid")"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && grep -qa qwengine "/proc/$pid/cmdline" 2>/dev/null \
+    && say "$pid"
+}
+
+is_running() { unit_running || fallback_pid >/dev/null; }
+
+recent_log() {
+  if [[ "$MODE" == fallback ]]; then
+    tail -n 40 "$RUN/qwengine.log" 2>/dev/null || true
+  else
+    journalctl --user -u "$UNIT" --since "@$1" -n 40 --no-pager -o cat 2>/dev/null || true
+  fi
+}
+
+require_curl() { command -v curl >/dev/null 2>&1 || die "curl is required (install it with your package manager)."; }
+
+check_install() {
+  local missing=() name
+  for name in "${profile_required[@]}"; do [[ -f "$QWENGINE_MODEL_DIR/$name" ]] || missing+=("$name"); done
+  (( ${#missing[@]} == 0 )) || die "Model files missing in $QWENGINE_MODEL_DIR (missing: ${missing[*]}). Set QWENGINE_MODEL_DIR to your Qwen4-35B-A3B-NVFP4 directory."
+}
+
+ensure_oneapi_runtime() {
+  local setvars="${ONEAPI_SETVARS:-${ONEAPI_ROOT:-/opt/intel/oneapi}/setvars.sh}"
+  if [[ -r "$setvars" ]]; then
+    set +euo pipefail
+    # shellcheck source=/dev/null
+    source "$setvars" --force >/dev/null 2>&1 || true
+    set -euo pipefail
+  fi
+  export ONEAPI_DEVICE_SELECTOR="${ONEAPI_DEVICE_SELECTOR:-level_zero:gpu}"
+}
+
+resolve_prewarm_mode() {
+  case "${QWENGINE_PREWARM_PLE,,}" in
+    0|off|false|no|none) say "off" ;;
+    1|on|true|yes|sync)  say "sync" ;;
+    bg|background|async) say "bg" ;;
+    auto|'')
+      # Default to bg when host RAM >= 36 GiB (checked by prewarm-ple.py --check-ram).
+      say "bg"
+      ;;
+    *) say "off" ;;
+  esac
+}
+
+run_ple_prewarm() {
+  local mode="$1" check_ram="${2:-0}" evict="${3:-1}"
+  local helper="$ROOT/scripts/prewarm-ple.py"
+  [[ -x "$helper" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  local args=("$QWENGINE_MODEL_DIR")
+  (( check_ram )) && args+=(--check-ram)
+  (( evict )) && args+=(--evict-non-ple)
+  case "$mode" in
+    sync)
+      python3 "$helper" "${args[@]}" || true
+      ;;
+    bg)
+      nohup python3 "$helper" "${args[@]}" >/dev/null 2>&1 < /dev/null &
+      ;;
+  esac
+}
+
+schedule_serve_prewarm() {
+  # Wait for /health so GPU weight loading finishes before prewarming PLE into page cache.
+  local check_ram="$1"
+  local helper="$ROOT/scripts/prewarm-ple.py"
+  [[ -x "$helper" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  local args=("$QWENGINE_MODEL_DIR" --evict-non-ple)
+  (( check_ram )) && args+=(--check-ram)
+  (
+    for _ in $(seq 180); do
+      if curl -fsS --max-time 2 "$BASE/health" 2>/dev/null | grep -q '"ok"'; then
+        exec python3 "$helper" "${args[@]}"
+      fi
+      sleep 1
+    done
+  ) </dev/null &
+}
+
+# ---- commands -------------------------------------------------------------------------------------
+cmd_serve() {
+  check_install
+  ensure_oneapi_runtime
+  if [[ "${_QWENGINE_FROM_START:-0}" != "1" ]]; then
+    apply_endpoint_overrides "$@"
+    local prewarm_mode
+    prewarm_mode="$(resolve_prewarm_mode)"
+    if [[ "$prewarm_mode" == "sync" ]]; then
+      schedule_serve_prewarm 0
+    elif [[ "$prewarm_mode" == "bg" ]]; then
+      schedule_serve_prewarm 1
+    fi
+  fi
+  local args=(
+    --model-dir "$QWENGINE_MODEL_DIR"
+    --model-id "$QWENGINE_MODEL_ID"
+    --host "$HOST"
+    --port "$PORT"
+    --ctx "$QWENGINE_CTX"
+    --prefill-chunk "$QWENGINE_PREFILL_CHUNK"
+    --snapshots "$QWENGINE_SNAPSHOTS"
+    --tp "$QWENGINE_TP"
+    "${profile_flags[@]}"
+  )
+  if [[ "$QWENGINE_TP" == "2" ]]; then
+    args+=(--devices "$QWENGINE_DEVICES")
+  else
+    args+=(--device "$QWENGINE_DEVICE")
+  fi
+  if [[ -n "$QWENGINE_DFLASH_DIR" ]]; then
+    args+=(--dflash-dir "$QWENGINE_DFLASH_DIR")
+  fi
+  local extra=()
+  if [[ -n "$QWENGINE_EXTRA_ARGS" ]]; then
+    read -r -a extra <<< "$QWENGINE_EXTRA_ARGS"
+  fi
+  cd "$ROOT"
+  exec "$SERVER" "${args[@]}" "${extra[@]}" "$@"
+}
+
+cmd_start() {
+  NOTIFY=1
+  require_curl
+  check_install
+  apply_endpoint_overrides "$@"
+  export HOST PORT
+  mkdir -p "$RUN"
+  exec 9>"$RUN/start.lock"
+  flock -n 9 || die "Another 'qwengine start' is already waiting for the server."
+  local since body
+  since="$(date +%s)"
+  if body="$(http_get /health)" && [[ "$body" == *'"ok"'* ]]; then
+    say "Already running: $BASE/v1 (model $QWENGINE_MODEL_ID)"
+    notify normal "Qwen4 qwengine (B70)" "Already running: $BASE/v1 (model $QWENGINE_MODEL_ID)"
+    return 0
+  fi
+  have_systemd || MODE=fallback
+  if is_running; then
+    if fallback_pid >/dev/null; then MODE=fallback; fi
+    load_active_endpoint
+    say "The server is already starting; waiting for it."
+  elif port_open; then
+    die "Port $PORT on $HOST is used by another program (see: ss -ltnp 'sport = :$PORT'). Stop it or set PORT."
+  elif [[ "$MODE" == systemd ]]; then
+    printf 'ACTIVE_HOST=%q\nACTIVE_PORT=%q\n' "$HOST" "$PORT" > "$RUN/endpoint.env"
+    systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
+    local env=() name
+    for name in "${VARS[@]}"; do
+      if [[ -v $name ]]; then env+=("--setenv=$name=${!name}"); fi
+    done
+    systemd-run --user --quiet --unit="$UNIT" --collect --service-type=exec \
+      --description="Qwen4-35B-A3B NVFP4 (qwengine-b70 TP=$QWENGINE_TP) on $HOST:$PORT" \
+      --working-directory="$ROOT" --property=TimeoutStopSec=30 \
+      --setenv=_QWENGINE_FROM_START=1 \
+      "${env[@]}" "$SELF" serve "$@" \
+      || unit_running || die "systemd-run could not start the user unit $UNIT."
+    say "Started user unit $UNIT (TP=$QWENGINE_TP, ctx=$QWENGINE_CTX, model=$QWENGINE_MODEL_ID); loading..."
+  else
+    printf 'ACTIVE_HOST=%q\nACTIVE_PORT=%q\n' "$HOST" "$PORT" > "$RUN/endpoint.env"
+    say "--- start $(date '+%F %T') ---" >> "$RUN/qwengine.log"
+    _QWENGINE_FROM_START=1 nohup setsid "$SELF" serve "$@" >> "$RUN/qwengine.log" 2>&1 < /dev/null 9>&- &
+    say "$!" > "$RUN/qwengine.pid"
+    say "Started process $! (no systemd user session; log: $RUN/qwengine.log); loading Qwen4-35B-A3B..."
+  fi
+
+  local start=$SECONDS next=0 elapsed
+  while :; do
+    if body="$(http_get /health)" && [[ "$body" == *'"ok"'* ]]; then
+      local prewarm_mode
+      prewarm_mode="$(resolve_prewarm_mode)"
+      if [[ "$prewarm_mode" == "sync" ]]; then
+        say "Server loaded after $((SECONDS - start)) s; prewarming 19.07 GiB PLE table into RAM..."
+        run_ple_prewarm sync 0 1
+      elif [[ "$prewarm_mode" == "bg" ]]; then
+        say "Prewarming 19.07 GiB PLE table in background..."
+        run_ple_prewarm bg 1 1
+      fi
+      say "Ready after $((SECONDS - start)) s: $BASE/v1 (model $QWENGINE_MODEL_ID)"
+      notify normal "Qwen4 qwengine (B70) ready" "$BASE/v1 (model $QWENGINE_MODEL_ID)"
+      return 0
+    fi
+    if ! is_running; then
+      say "The server exited during startup. Last log lines:" >&2
+      recent_log "$since" >&2
+      die "The server failed to start; see: $(basename -- "$0") logs"
+    fi
+    elapsed=$((SECONDS - start))
+    if (( elapsed >= QWENGINE_START_TIMEOUT )); then
+      say "Last log lines:" >&2
+      recent_log "$since" >&2
+      die "Not ready after $elapsed s; check logs or stop it."
+    fi
+    if (( elapsed >= next )); then
+      say "Waiting for $BASE/health (${elapsed} s)..."
+      next=$((next + 10))
+    fi
+    sleep 1
+  done
+}
+
+cmd_stop() {
+  NOTIFY=1
+  load_active_endpoint
+  apply_endpoint_overrides "$@"
+  local stopped=0 pid
+  if unit_running; then
+    systemctl --user stop "$UNIT" || die "systemctl --user stop $UNIT failed."
+    stopped=1
+  fi
+  if pid="$(fallback_pid)"; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 60); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -KILL "$pid" 2>/dev/null || true
+    stopped=1
+  fi
+  rm -f "$RUN/qwengine.pid" "$RUN/endpoint.env"
+  if (( ! stopped )); then
+    if port_open; then
+      die "Not started by qwengine-b70, but port $PORT on $HOST is in use (see: ss -ltnp 'sport = :$PORT')."
+    fi
+    say "Not running."
+    return 0
+  fi
+  for _ in $(seq 30); do port_open || break; sleep 0.5; done
+  if port_open; then die "Stopped, but port $PORT is still in use (see: ss -ltnp 'sport = :$PORT')."; fi
+  say "Stopped."
+  notify normal "Qwen4 qwengine (B70)" "Stopped; GPU memory released."
+}
+
+cmd_status() {
+  require_curl
+  load_active_endpoint
+  apply_endpoint_overrides "$@"
+  local state='stopped' code=3 health models pid rest value key cards=() re
+  if pid="$(fallback_pid)"; then
+    state="process $pid (log $(display_path "$RUN/qwengine.log"))"
+  elif have_systemd && [[ "$(unit_state)" != inactive ]]; then
+    state="unit $UNIT: $(unit_state)"
+  fi
+  say "Server:  $state"
+  say "Binary:  $(display_path "$SERVER")"
+  say "Config:  TP=$QWENGINE_TP ctx=$QWENGINE_CTX snapshots=$QWENGINE_SNAPSHOTS dflash=$( [[ -n "$QWENGINE_DFLASH_DIR" ]] && display_path "$QWENGINE_DFLASH_DIR" || printf 'off' ) prewarm_ple=$QWENGINE_PREWARM_PLE"
+  say "Model:   $(display_path "$QWENGINE_MODEL_DIR") (id: $QWENGINE_MODEL_ID)"
+  if health="$(http_get /health)"; then
+    models="$(http_get /v1/models || true)"
+    say "Health:  $(json_field status "$health")"
+    rest="$models" re='\{([^{}]*)\}(.*)'
+    while [[ "$rest" =~ $re ]]; do
+      value="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+      key="$(json_field id "$value")"
+      [[ -z "$key" ]] || cards+=("$key ($(json_field max_model_len "$value") tokens)")
+    done
+    if (( ${#cards[@]} )); then
+      value="$(IFS=,; say "${cards[*]}")"
+      say "API:     $BASE/v1  ${value//,/, }"
+    else
+      say "API:     $BASE/v1"
+    fi
+    code=0
+  elif is_running; then
+    say "Health:  not answering yet (starting; see: $(basename -- "$0") logs -f)"
+    code=1
+  elif port_open; then
+    say "Health:  port $PORT is used by another program"
+  fi
+  if command -v xpu-smi >/dev/null 2>&1; then
+    xpu-smi discovery --dump 1,2 2>/dev/null | sed 's/^/GPU:     /' || true
+  elif [[ -x "$ONEAPI_ROOT/compiler/latest/bin/sycl-ls" ]]; then
+    "$ONEAPI_ROOT/compiler/latest/bin/sycl-ls" 2>/dev/null \
+      | grep '^\[level_zero:gpu\]' | sed 's/^/GPU:     /' || true
+  elif command -v sycl-ls >/dev/null 2>&1; then
+    sycl-ls 2>/dev/null | grep '^\[level_zero:gpu\]' | sed 's/^/GPU:     /' || true
+  fi
+  return "$code"
+}
+
+cmd_logs() {
+  local follow=0 rest=() arg
+  for arg in "$@"; do
+    case "$arg" in -f|--follow) follow=1 ;; *) rest+=("$arg") ;; esac
+  done
+  if fallback_pid >/dev/null || ! have_systemd; then
+    [[ -r "$RUN/qwengine.log" ]] || die "No log yet ($RUN/qwengine.log)."
+    if (( follow )); then exec tail -n 200 -F "$RUN/qwengine.log"; fi
+    exec tail -n 200 "$RUN/qwengine.log"
+  fi
+  if (( follow )); then rest+=(-f); fi
+  exec journalctl --user -u "$UNIT" -n 200 --no-pager "${rest[@]}"
+}
+
+cmd_prewarm() {
+  check_install
+  run_ple_prewarm sync 0
+}
+
+command="${1:-help}"
+if (( $# )); then shift; fi
+case "$command" in
+  serve) cmd_serve "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  restart) cmd_stop; cmd_start "$@" ;;
+  status) cmd_status "$@" ;;
+  logs) cmd_logs "$@" ;;
+  prewarm) cmd_prewarm "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

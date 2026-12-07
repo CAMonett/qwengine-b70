@@ -1,0 +1,26 @@
+2026-12-06 16:09:44.336 info [qwengine] loaded Qwen4-35B-A3B from ~/models/qwengine/qwen4-35b-a3b-nvfp4 in 5.5 s
+sampling                    greedy (temperature 0)
+finish reason               output-limit
+prompt tokens               89
+reused prompt tokens        0
+generated tokens            1200
+reasoning tokens            0
+prepare                     0.001 s
+prefill                     0.164 s
+decode                      8.913 s
+total                       9.090 s
+prefill speed               541.0 tok/s
+decode speed                134.5 tok/s
+speculation                 none
+spec rounds (mtp/lookup)    0 / 0
+spec accepted/drafted       0 / 0
+spec tokens per round       1.00 tok/round
+spec accepted by position   0,0,0,0,0,0,0
+ple lookups                 20608
+dense weights (vram)        1.31 GiB
+nvfp4 experts (vram)        8.44 GiB
+state+kv (vram)             0.08 GiB
+workspace (vram)            1.10 GiB
+host embedding (ram)        0.00 GiB
+ple table (mmap)            19.07 GiB
+host pinned                 0.13 GiB

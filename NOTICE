@@ -1,0 +1,58 @@
+qwengine
+A C++/SYCL (Level Zero) inference engine for Qwen4-35B-A3B on Intel Arc Pro B70
+(Battlemage, intel_gpu_bmg_g31).
+
+This branch (intel-b70-opt) is a SYCL / Level Zero port of qwengine. It is derived
+from joeldeteves/qwengine (Ampere sm_80/sm_86 support and single-process TP2),
+which is itself derived from satellitedown/qwengine (originally a C++/CUDA engine
+for Qwen4-35B-A3B on NVIDIA Blackwell sm_120a).
+
+qwengine is derived in part from fngine, ingine, and Cinference (which is derived
+from NInfer). Files copied or adapted from those projects carry a header noting
+their origin. The Apache License, Version 2.0 text is retained unchanged in LICENSE.
+
+fngine
+https://github.com/satellitedown/fngine
+Distributed under the Apache License, Version 2.0.
+
+ingine
+https://github.com/satellitedown/ingine-batch
+https://github.com/satellitedown/inkling-2-mini-abliterated-ingine
+Distributed under the Apache License, Version 2.0.
+
+Cinference
+https://github.com/satellitedown/cinference
+Distributed under the Apache License, Version 2.0.
+
+NInfer (by Neroued and its contributors)
+https://github.com/Neroued/ninfer
+Distributed under the Apache License, Version 2.0.
+
+Modifications by qwengine: retargeted to Qwen4-35B-A3B (hidden size 2048, four
+gated-residual streams with low-rank 256, 30 Gated DeltaNet layers and 10 sparse
+attention layers, 256 GPU-resident NVFP4 routed experts per layer, FP8-E4M3
+RAM/mmap-backed PLE n-gram table, FP8-row dense weights, and MTP + prompt-lookup
+speculative decoding) loaded directly from Hugging Face safetensors directories.
+
+Intel port modifications (this branch): SYCL / Level Zero backend for Intel Arc
+Pro B70 (Battlemage, intel_gpu_bmg_g31). Copyright 2026 Charles Monett.
+
+Vendored dependencies retain their original copyright and license notices:
+- cpp-httplib: third_party/cpp-httplib/LICENSE
+  Copyright (c) 2017 yhirose; MIT License.
+- llama-jinja: third_party/llama-jinja/LICENSE
+  Copyright (c) 2023-2026 The ggml authors; MIT License.
+- nlohmann/json: third_party/nlohmann/LICENSE.MIT
+  Copyright (c) 2013-2025 Niels Lohmann; MIT License.
+- spdlog: third_party/spdlog/LICENSE
+  Copyright (c) 2016 - present, Gabi Melman and spdlog contributors; MIT License.
+  Its bundled fmt code also retains its own copyright and MIT license notices.
+- stb_image: third_party/stb/stb_image.h
+  Sean Barrett and contributors; Public Domain (Unlicense) or MIT License.
+- utf8proc: third_party/utf8proc/LICENSE.md
+  Includes the original Public Software Group and subsequent contributor
+  notices, along with the Unicode data notices reproduced in that file.
+
+No model weights are included in this source distribution. The Qwen4-35B-A3B
+base weights and the Integral-Inference/Qwen4-35B-A3B-NVFP4 quantization
+carry their own licenses and notices.
