@@ -462,12 +462,42 @@ int moe_tiles_capacity(int max_T) {
     return std::max(moe_max_tiles_for(std::min(max_T, 512), 32), moe_max_tiles_for(max_T, 128));
 }
 
+// Accumulate 4 FP8 weights (packed in uint32_t) against 4 BF16 activations (packed in uint2).
+inline float fma_e4m3x4_bf16x4(std::uint32_t w4, sycl::uint2 x4, float acc) noexcept {
+    const sycl::half2 h0 = e4m3x2_to_half2(static_cast<std::uint16_t>(w4 & 0xFFFFu));
+    const sycl::half2 h1 = e4m3x2_to_half2(static_cast<std::uint16_t>(w4 >> 16));
+    float x0, x1, x2, x3;
+    bf16x2_u32_to_f32(x4.x(), x0, x1);
+    bf16x2_u32_to_f32(x4.y(), x2, x3);
+    acc = sycl::fma(static_cast<float>(h0.x()), x0, acc);
+    acc = sycl::fma(static_cast<float>(h0.y()), x1, acc);
+    acc = sycl::fma(static_cast<float>(h1.x()), x2, acc);
+    acc = sycl::fma(static_cast<float>(h1.y()), x3, acc);
+    return acc;
+}
+
+// Nested reverse-order FMA matching launch_swiglu_gemv (bit-exact SwiGLU parity).
+inline float fma_e4m3x4_bf16x4_rev(std::uint32_t w4, sycl::uint2 x4, float acc) noexcept {
+    const sycl::half2 h0 = e4m3x2_to_half2(static_cast<std::uint16_t>(w4 & 0xFFFFu));
+    const sycl::half2 h1 = e4m3x2_to_half2(static_cast<std::uint16_t>(w4 >> 16));
+    float x0, x1, x2, x3;
+    bf16x2_u32_to_f32(x4.x(), x0, x1);
+    bf16x2_u32_to_f32(x4.y(), x2, x3);
+    return sycl::fma(
+        static_cast<float>(h0.x()), x0,
+        sycl::fma(static_cast<float>(h0.y()), x1,
+                  sycl::fma(static_cast<float>(h1.x()), x2,
+                            sycl::fma(static_cast<float>(h1.y()), x3, acc))));
+}
+
 // ------------------------------------------------------------------ decode kernels
 
-template <int Inter, int MaxM>
+template <int Inter, int MaxM, bool FuseShared = false>
 void launch_moe_up_decode(sycl::queue& q, const __nv_bfloat16* x, std::int32_t M,
                           const std::int32_t* idx, const Nvfp4Experts& experts,
-                          __nv_bfloat16* out) {
+                          __nv_bfloat16* out, const std::uint8_t* sh_gu_codes = nullptr,
+                          const __nv_bfloat16* sh_gu_scales = nullptr,
+                          __nv_bfloat16* sh_out = nullptr) {
     constexpr int kK = kH;        // 2048
     constexpr int kR = 2 * Inter;
     constexpr int kCB = kK / 2;   // 1024
@@ -481,23 +511,80 @@ void launch_moe_up_decode(sycl::queue& q, const __nv_bfloat16* x, std::int32_t M
 
     if constexpr (MaxM == 1 && Inter == kI) {
         // TP1 M=1 fast path: 2 channels per SG16 (4 SG16s/WG = 8 channels/WG) shares one load of x
-        // across 4 NVFP4 rows (gate0, up0, gate1, up1).
+        // across 4 NVFP4 rows (4 KB weights/WG). When FuseShared=true, grp0 in {0, 1} runs FP8
+        // shared_gate_up at 1 channel per SG16 (also 4 KB weights/WG, matching NVFP4 WG cost and
+        // keeping the entire kernel in 128-GRF full-occupancy mode), and grp0==2..kTopK+1 runs
+        // routed NVFP4 experts 0..7.
         constexpr int kChPerSg = 2;
         constexpr int kChPerWg = 8;
         constexpr int kWg = (kChPerWg / kChPerSg) * 16;  // 64 threads
         constexpr int n_i_blocks = Inter / kChPerWg;
+        constexpr int n_dim0 = FuseShared ? (kTopK + 2) : kTopK;
         q.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(kTopK, static_cast<std::size_t>(n_i_blocks) * kWg),
+            sycl::nd_range<2>(sycl::range<2>(n_dim0, static_cast<std::size_t>(n_i_blocks) * kWg),
                               sycl::range<2>(1, kWg)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                const int slot = static_cast<int>(item.get_group(0));
+                const int grp0 = static_cast<int>(item.get_group(0));
                 const int i_blk = static_cast<int>(item.get_group(1));
                 auto sg = item.get_sub_group();
                 const int sg_id = static_cast<int>(sg.get_group_linear_id());
                 const int lane = static_cast<int>(sg.get_local_linear_id());
-
-                const int e = idx[slot];
                 const int ch0 = i_blk * kChPerWg + sg_id * kChPerSg;
+
+                if constexpr (FuseShared) {
+                    if (grp0 < 2) {
+                        const int ch = ch0 + grp0;
+                        const std::uint8_t* wg = sh_gu_codes + static_cast<std::size_t>(ch) * kK;
+                        const std::uint8_t* wu = sh_gu_codes + static_cast<std::size_t>(Inter + ch) * kK;
+                        // Match launch_swiglu_gemv<true, 1, 2, 4> KSplit=2 reduction order bit-for-bit.
+                        float age = 0.0f, aue = 0.0f, ago = 0.0f, auo = 0.0f;
+                        for (int c = lane * 16; c < kK; c += 512) {
+                            {
+                                const auto x0 = *reinterpret_cast<const sycl::uint4*>(x + c);
+                                const auto x1 = *reinterpret_cast<const sycl::uint4*>(x + c + 8);
+                                const sycl::uint2 xp[4] = {
+                                    sycl::uint2(x0.x(), x0.y()), sycl::uint2(x0.z(), x0.w()),
+                                    sycl::uint2(x1.x(), x1.y()), sycl::uint2(x1.z(), x1.w())};
+                                const auto gw = *reinterpret_cast<const sycl::uint4*>(wg + c);
+                                const auto uw = *reinterpret_cast<const sycl::uint4*>(wu + c);
+                                age = fma_e4m3x4_bf16x4_rev(gw.x(), xp[0], age);
+                                age = fma_e4m3x4_bf16x4_rev(gw.y(), xp[1], age);
+                                age = fma_e4m3x4_bf16x4_rev(gw.z(), xp[2], age);
+                                age = fma_e4m3x4_bf16x4_rev(gw.w(), xp[3], age);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.x(), xp[0], aue);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.y(), xp[1], aue);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.z(), xp[2], aue);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.w(), xp[3], aue);
+                            }
+                            {
+                                const int co = c + 256;
+                                const auto x0 = *reinterpret_cast<const sycl::uint4*>(x + co);
+                                const auto x1 = *reinterpret_cast<const sycl::uint4*>(x + co + 8);
+                                const sycl::uint2 xp[4] = {
+                                    sycl::uint2(x0.x(), x0.y()), sycl::uint2(x0.z(), x0.w()),
+                                    sycl::uint2(x1.x(), x1.y()), sycl::uint2(x1.z(), x1.w())};
+                                const auto gw = *reinterpret_cast<const sycl::uint4*>(wg + co);
+                                const auto uw = *reinterpret_cast<const sycl::uint4*>(wu + co);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.x(), xp[0], ago);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.y(), xp[1], ago);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.z(), xp[2], ago);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.w(), xp[3], ago);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.x(), xp[0], auo);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.y(), xp[1], auo);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.z(), xp[2], auo);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.w(), xp[3], auo);
+                            }
+                        }
+                        const float g = (sg16_sum(sg, age) + sg16_sum(sg, ago)) * __bfloat162float(sh_gu_scales[ch]);
+                        const float u = (sg16_sum(sg, aue) + sg16_sum(sg, auo)) * __bfloat162float(sh_gu_scales[Inter + ch]);
+                        if (lane == 0) {
+                            sh_out[ch] = __float2bfloat16_rn(silu_f(g) * u);
+                        }
+                        return;
+                    }
+                }
+                const int slot = FuseShared ? (grp0 - 2) : grp0;
+                const int e = idx[slot];
                 const float gfac = gfac_ptr[e];
                 const float ufac = ufac_ptr[e];
 
@@ -555,21 +642,116 @@ void launch_moe_up_decode(sycl::queue& q, const __nv_bfloat16* x, std::int32_t M
     constexpr int kChPerWg = 4;   // 4 SG16 subgroups per WG -> 4 SwiGLU channels
     constexpr int kWg = kChPerWg * 16;  // 64 threads
     const int n_slots = M * kTopK;
+    const int n_dim0 = FuseShared ? (n_slots + 1) : n_slots;
     const int n_i_blocks = Inter / kChPerWg;
 
     q.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(static_cast<std::size_t>(n_slots),
+        sycl::nd_range<2>(sycl::range<2>(static_cast<std::size_t>(n_dim0),
                                          static_cast<std::size_t>(n_i_blocks) * kWg),
                           sycl::range<2>(1, kWg)),
         [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-            const int slot = static_cast<int>(item.get_group(0));
+            const int grp0 = static_cast<int>(item.get_group(0));
             const int i_blk = static_cast<int>(item.get_group(1));
             auto sg = item.get_sub_group();
             const int sg_id = static_cast<int>(sg.get_group_linear_id());
             const int lane = static_cast<int>(sg.get_local_linear_id());
-
-            const int e = idx[slot];
             const int ch = i_blk * kChPerWg + sg_id;
+
+            if constexpr (FuseShared) {
+                if (grp0 == 0) {
+                    const std::uint8_t* wg_r = sh_gu_codes + static_cast<std::size_t>(ch) * kK;
+                    const std::uint8_t* wu_r = sh_gu_codes + static_cast<std::size_t>(Inter + ch) * kK;
+                    const float g_sc = __bfloat162float(sh_gu_scales[ch]);
+                    const float u_sc = __bfloat162float(sh_gu_scales[Inter + ch]);
+                    if constexpr (MaxM == 1) {
+                        // Match launch_swiglu_gemv<true, 1, 2, 4> KSplit=2 reduction order bit-for-bit.
+                        float age = 0.0f, aue = 0.0f, ago = 0.0f, auo = 0.0f;
+                        for (int c = lane * 16; c < kK; c += 512) {
+                            {
+                                const auto x0 = *reinterpret_cast<const sycl::uint4*>(x + c);
+                                const auto x1 = *reinterpret_cast<const sycl::uint4*>(x + c + 8);
+                                const sycl::uint2 xp[4] = {
+                                    sycl::uint2(x0.x(), x0.y()), sycl::uint2(x0.z(), x0.w()),
+                                    sycl::uint2(x1.x(), x1.y()), sycl::uint2(x1.z(), x1.w())};
+                                const auto gw = *reinterpret_cast<const sycl::uint4*>(wg_r + c);
+                                const auto uw = *reinterpret_cast<const sycl::uint4*>(wu_r + c);
+                                age = fma_e4m3x4_bf16x4_rev(gw.x(), xp[0], age);
+                                age = fma_e4m3x4_bf16x4_rev(gw.y(), xp[1], age);
+                                age = fma_e4m3x4_bf16x4_rev(gw.z(), xp[2], age);
+                                age = fma_e4m3x4_bf16x4_rev(gw.w(), xp[3], age);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.x(), xp[0], aue);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.y(), xp[1], aue);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.z(), xp[2], aue);
+                                aue = fma_e4m3x4_bf16x4_rev(uw.w(), xp[3], aue);
+                            }
+                            {
+                                const int co = c + 256;
+                                const auto x0 = *reinterpret_cast<const sycl::uint4*>(x + co);
+                                const auto x1 = *reinterpret_cast<const sycl::uint4*>(x + co + 8);
+                                const sycl::uint2 xp[4] = {
+                                    sycl::uint2(x0.x(), x0.y()), sycl::uint2(x0.z(), x0.w()),
+                                    sycl::uint2(x1.x(), x1.y()), sycl::uint2(x1.z(), x1.w())};
+                                const auto gw = *reinterpret_cast<const sycl::uint4*>(wg_r + co);
+                                const auto uw = *reinterpret_cast<const sycl::uint4*>(wu_r + co);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.x(), xp[0], ago);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.y(), xp[1], ago);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.z(), xp[2], ago);
+                                ago = fma_e4m3x4_bf16x4_rev(gw.w(), xp[3], ago);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.x(), xp[0], auo);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.y(), xp[1], auo);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.z(), xp[2], auo);
+                                auo = fma_e4m3x4_bf16x4_rev(uw.w(), xp[3], auo);
+                            }
+                        }
+                        const float g = (sg16_sum(sg, age) + sg16_sum(sg, ago)) * g_sc;
+                        const float u = (sg16_sum(sg, aue) + sg16_sum(sg, auo)) * u_sc;
+                        if (lane == 0) sh_out[ch] = __float2bfloat16_rn(silu_f(g) * u);
+                    } else {
+                        float ag[MaxM], au[MaxM];
+#pragma unroll
+                        for (int t = 0; t < MaxM; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+                        for (int c = lane * 16; c < kK; c += 256) {
+                            const auto wcg = *reinterpret_cast<const sycl::uint4*>(wg_r + c);
+                            const auto wcu = *reinterpret_cast<const sycl::uint4*>(wu_r + c);
+                            const std::uint32_t gw[4] = {wcg.x(), wcg.y(), wcg.z(), wcg.w()};
+                            const std::uint32_t uw[4] = {wcu.x(), wcu.y(), wcu.z(), wcu.w()};
+#pragma unroll
+                            for (int g = 0; g < 4; ++g) {
+                                const sycl::half2 gh0 = e4m3x2_to_half2(static_cast<std::uint16_t>(gw[g] & 0xFFFFu));
+                                const sycl::half2 gh1 = e4m3x2_to_half2(static_cast<std::uint16_t>(gw[g] >> 16));
+                                const sycl::half2 uh0 = e4m3x2_to_half2(static_cast<std::uint16_t>(uw[g] & 0xFFFFu));
+                                const sycl::half2 uh1 = e4m3x2_to_half2(static_cast<std::uint16_t>(uw[g] >> 16));
+                                const float g0 = static_cast<float>(gh0.x()), g1 = static_cast<float>(gh0.y());
+                                const float g2 = static_cast<float>(gh1.x()), g3 = static_cast<float>(gh1.y());
+                                const float u0 = static_cast<float>(uh0.x()), u1 = static_cast<float>(uh0.y());
+                                const float u2 = static_cast<float>(uh1.x()), u3 = static_cast<float>(uh1.y());
+                                const int cg = c + g * 4;
+                                for (int t = 0; t < M; ++t) {
+                                    const auto xv = *reinterpret_cast<const sycl::uint2*>(
+                                        x + static_cast<std::size_t>(t) * kK + cg);
+                                    float x0, x1, x2, x3;
+                                    bf16x2_u32_to_f32(xv.x(), x0, x1);
+                                    bf16x2_u32_to_f32(xv.y(), x2, x3);
+                                    ag[t] = sycl::fma(g0, x0, sycl::fma(g1, x1, sycl::fma(g2, x2, sycl::fma(g3, x3, ag[t]))));
+                                    au[t] = sycl::fma(u0, x0, sycl::fma(u1, x1, sycl::fma(u2, x2, sycl::fma(u3, x3, au[t]))));
+                                }
+                            }
+                        }
+                        for (int t = 0; t < M; ++t) {
+                            const float gv = sg16_sum(sg, ag[t]) * g_sc;
+                            const float uv = sg16_sum(sg, au[t]) * u_sc;
+                            if (lane == 0) {
+                                sh_out[static_cast<std::size_t>(t) * Inter + ch] =
+                                    __float2bfloat16_rn(silu_f(gv) * uv);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+
+            const int slot = FuseShared ? (grp0 - 1) : grp0;
+            const int e = idx[slot];
             const std::size_t row_g = static_cast<std::size_t>(e) * kR + 2 * ch;
             const std::size_t row_u = row_g + 1;
             const std::uint8_t* wg_row = w13 + row_g * kCB;
@@ -668,11 +850,16 @@ void launch_moe_up_decode(sycl::queue& q, const __nv_bfloat16* x, std::int32_t M
         });
 }
 
-template <int Inter, int MaxM, bool PartialOut, typename TPartial>
+template <int Inter, int MaxM, bool PartialOut, typename TPartial, bool FuseShared = false>
 void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32_t M,
                             const std::int32_t* idx, const float* wts,
                             const Nvfp4Experts& experts, const float* y_shared, const float* inj,
-                            float* X, TPartial* y_partial) {
+                            float* X, TPartial* y_partial,
+                            const __nv_bfloat16* shared_h = nullptr,
+                            const std::uint8_t* shared_dn_codes = nullptr,
+                            const __nv_bfloat16* shared_dn_scales = nullptr,
+                            const float* shared_gate_logit = nullptr,
+                            std::int32_t gate_stride = 0) {
     constexpr int kK = Inter;   // 512 (TP1) or 256 (TP2)
     constexpr int kR = kH;      // 2048
     constexpr int kCB = kK / 2;
@@ -749,8 +936,31 @@ void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32
                     }
                 }
 
+                if constexpr (FuseShared) {
+                    const std::uint8_t* sr = shared_dn_codes + static_cast<std::size_t>(ch) * kK;
+                    float ash = 0.0f;
+                    for (int c = lane * 16; c < kK; c += 256) {
+                        const auto w0 = *reinterpret_cast<const sycl::uint4*>(sr + c);
+                        const auto x0 = *reinterpret_cast<const sycl::uint4*>(shared_h + c);
+                        const auto x1 = *reinterpret_cast<const sycl::uint4*>(shared_h + c + 8);
+                        ash = fma_e4m3x4_bf16x4(w0.x(), sycl::uint2(x0.x(), x0.y()), ash);
+                        ash = fma_e4m3x4_bf16x4(w0.y(), sycl::uint2(x0.z(), x0.w()), ash);
+                        ash = fma_e4m3x4_bf16x4(w0.z(), sycl::uint2(x1.x(), x1.y()), ash);
+                        ash = fma_e4m3x4_bf16x4(w0.w(), sycl::uint2(x1.z(), x1.w()), ash);
+                    }
+                    const float ash_sum = sg16_sum(sg, ash);
+                    if (lane == 0) {
+#pragma clang fp contract(off)
+                        const float sv = ash_sum * __bfloat162float(shared_dn_scales[ch]);
+                        const float ysh = sigmoid_f(shared_gate_logit[0]) * sv;
+                        sum = sum + ysh;
+                    }
+                }
+
                 if (lane == 0) {
-                    if (y_shared != nullptr) sum += y_shared[ch];
+                    if constexpr (!FuseShared) {
+                        if (y_shared != nullptr) sum += y_shared[ch];
+                    }
                     if constexpr (PartialOut) {
                         if constexpr (std::is_same_v<TPartial, float>) {
                             y_partial[ch] = sum;
@@ -775,6 +985,7 @@ void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32
     // - Subgroup-private ybuf slice -> no final workgroup barrier before combine!
     constexpr int kChPerWg = 16;
     constexpr int kWg      = kChPerWg * 16;  // 256 threads
+    constexpr int kYStride = MaxM * kTopK + (FuseShared ? MaxM : 0);
     const int n_slots = M * kTopK;
 
     q.submit([&](sycl::handler& cgh) {
@@ -783,7 +994,7 @@ void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32
         sycl::local_accessor<std::uint64_t, 1> umask(MaxM * kTopK, cgh);
         sycl::local_accessor<int, 1> nuniq(1, cgh);
         sycl::local_accessor<std::uint64_t, 1> first_bits(4, cgh);
-        sycl::local_accessor<float, 1> ybuf(kChPerWg * MaxM * kTopK, cgh);
+        sycl::local_accessor<float, 1> ybuf(kChPerWg * kYStride, cgh);
 
         cgh.parallel_for(
             sycl::nd_range<1>(static_cast<std::size_t>(kR / kChPerWg) * kWg, kWg),
@@ -830,7 +1041,7 @@ void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32
 
                 const int U = nuniq[0];
                 const int ch = wg * kChPerWg + sg_id;
-                const int ybase = sg_id * (MaxM * kTopK);
+                const int ybase = sg_id * kYStride;
 
                 for (int u = 0; u < U; ++u) {
                     const int e = uexp[u];
@@ -910,6 +1121,55 @@ void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32
                     }
                 }
 
+                if constexpr (FuseShared) {
+                    const std::uint8_t* sr = shared_dn_codes + static_cast<std::size_t>(ch) * kK;
+                    const float rscale = __bfloat162float(shared_dn_scales[ch]);
+                    if constexpr (kK == 256) {
+                        const auto wc = *reinterpret_cast<const sycl::uint4*>(sr + lane * 16);
+                        const std::uint32_t ww[4] = {wc.x(), wc.y(), wc.z(), wc.w()};
+                        for (int t = 0; t < M; ++t) {
+                            const auto x0 = *reinterpret_cast<const sycl::uint4*>(
+                                shared_h + static_cast<std::size_t>(t) * kK + lane * 16);
+                            const auto x1 = *reinterpret_cast<const sycl::uint4*>(
+                                shared_h + static_cast<std::size_t>(t) * kK + lane * 16 + 8);
+                            float a = 0.0f;
+                            a = fma_e4m3x4_bf16x4(ww[0], sycl::uint2(x0.x(), x0.y()), a);
+                            a = fma_e4m3x4_bf16x4(ww[1], sycl::uint2(x0.z(), x0.w()), a);
+                            a = fma_e4m3x4_bf16x4(ww[2], sycl::uint2(x1.x(), x1.y()), a);
+                            a = fma_e4m3x4_bf16x4(ww[3], sycl::uint2(x1.z(), x1.w()), a);
+                            const float v = sg16_sum(sg, a) * rscale;
+                            if (lane == 0) {
+                                ybuf[ybase + MaxM * kTopK + t] =
+                                    sigmoid_f(shared_gate_logit[static_cast<std::size_t>(t) * gate_stride]) * v;
+                            }
+                        }
+                    } else {
+                        const auto wc0 = *reinterpret_cast<const sycl::uint4*>(sr + lane * 16);
+                        const auto wc1 = *reinterpret_cast<const sycl::uint4*>(sr + 256 + lane * 16);
+                        for (int t = 0; t < M; ++t) {
+                            const __nv_bfloat16* xt = shared_h + static_cast<std::size_t>(t) * kK;
+                            float a = 0.0f;
+                            const auto x00 = *reinterpret_cast<const sycl::uint4*>(xt + lane * 16);
+                            const auto x01 = *reinterpret_cast<const sycl::uint4*>(xt + lane * 16 + 8);
+                            a = fma_e4m3x4_bf16x4(wc0.x(), sycl::uint2(x00.x(), x00.y()), a);
+                            a = fma_e4m3x4_bf16x4(wc0.y(), sycl::uint2(x00.z(), x00.w()), a);
+                            a = fma_e4m3x4_bf16x4(wc0.z(), sycl::uint2(x01.x(), x01.y()), a);
+                            a = fma_e4m3x4_bf16x4(wc0.w(), sycl::uint2(x01.z(), x01.w()), a);
+                            const auto x10 = *reinterpret_cast<const sycl::uint4*>(xt + 256 + lane * 16);
+                            const auto x11 = *reinterpret_cast<const sycl::uint4*>(xt + 256 + lane * 16 + 8);
+                            a = fma_e4m3x4_bf16x4(wc1.x(), sycl::uint2(x10.x(), x10.y()), a);
+                            a = fma_e4m3x4_bf16x4(wc1.y(), sycl::uint2(x10.z(), x10.w()), a);
+                            a = fma_e4m3x4_bf16x4(wc1.z(), sycl::uint2(x11.x(), x11.y()), a);
+                            a = fma_e4m3x4_bf16x4(wc1.w(), sycl::uint2(x11.z(), x11.w()), a);
+                            const float v = sg16_sum(sg, a) * rscale;
+                            if (lane == 0) {
+                                ybuf[ybase + MaxM * kTopK + t] =
+                                    sigmoid_f(shared_gate_logit[static_cast<std::size_t>(t) * gate_stride]) * v;
+                            }
+                        }
+                    }
+                }
+
                 // Subgroup-private combine (no cross-SG barrier needed!): lane t handles token t.
                 sycl::group_barrier(sg);
                 if (lane < M) {
@@ -920,7 +1180,9 @@ void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32
                         const int sl = t * kTopK + k;
                         sum = sycl::fma(wts[sl], ybuf[ybase + sl], sum);
                     }
-                    if (y_shared != nullptr) {
+                    if constexpr (FuseShared) {
+                        sum += ybuf[ybase + MaxM * kTopK + t];
+                    } else if (y_shared != nullptr) {
                         sum += y_shared[static_cast<std::size_t>(t) * kH + ch];
                     }
                     if constexpr (PartialOut) {
@@ -1250,6 +1512,96 @@ void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M,
     } else {
         launch_moe_down_decode<kI / 2, kMaxM, true, float>(q, act, M, idx, wts, experts, y_shared,
                                                            nullptr, nullptr, y_out);
+    }
+}
+
+void moe_up_shared_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
+                          const Nvfp4Experts& experts, const std::uint8_t* shared_gu_codes,
+                          const __nv_bfloat16* shared_gu_scales, __nv_bfloat16* act,
+                          __nv_bfloat16* shared_h, cudaStream_t stream, std::int32_t tp) {
+    require(M >= 1 && M <= kMaxM, "moe_up_shared_decode: M must be in 1..8");
+    require(tp == 1 || tp == 2, "moe_up_shared_decode: tp must be 1 or 2");
+    require(x && idx && experts.w13 && experts.w13_scale && experts.w13_gate_factor &&
+                experts.w13_up_factor && shared_gu_codes && shared_gu_scales && act && shared_h,
+            "moe_up_shared_decode: null pointer");
+    auto& q = sycl_rt::queue(stream);
+    if (tp == 1) {
+        if (M == 1) {
+            launch_moe_up_decode<kI, 1, true>(q, x, M, idx, experts, act, shared_gu_codes,
+                                              shared_gu_scales, shared_h);
+        } else {
+            launch_moe_up_decode<kI, kMaxM, true>(q, x, M, idx, experts, act, shared_gu_codes,
+                                                  shared_gu_scales, shared_h);
+        }
+    } else {
+        if (M == 1) {
+            launch_moe_up_decode<kI / 2, 1, true>(q, x, M, idx, experts, act, shared_gu_codes,
+                                                  shared_gu_scales, shared_h);
+        } else {
+            launch_moe_up_decode<kI / 2, kMaxM, true>(q, x, M, idx, experts, act, shared_gu_codes,
+                                                      shared_gu_scales, shared_h);
+        }
+    }
+}
+
+void moe_down_shared_combine_decode(const __nv_bfloat16* act, std::int32_t M,
+                                    const std::int32_t* idx, const float* wts,
+                                    const Nvfp4Experts& experts, const __nv_bfloat16* shared_h,
+                                    const std::uint8_t* shared_dn_codes,
+                                    const __nv_bfloat16* shared_dn_scales,
+                                    const float* shared_gate_logit, std::int32_t gate_stride,
+                                    const float* inj, float* X, cudaStream_t stream,
+                                    std::int32_t tp) {
+    require(M >= 1 && M <= kMaxM, "moe_down_shared_combine_decode: M must be in 1..8");
+    require(tp == 1 || tp == 2, "moe_down_shared_combine_decode: tp must be 1 or 2");
+    require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor &&
+                shared_h && shared_dn_codes && shared_dn_scales && shared_gate_logit && inj && X,
+            "moe_down_shared_combine_decode: null pointer");
+    auto& q = sycl_rt::queue(stream);
+    if (tp == 1) {
+        if (M == 1) {
+            launch_moe_down_decode<kI, 1, false, float, true>(
+                q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
+                shared_dn_scales, shared_gate_logit, gate_stride);
+        } else {
+            launch_moe_down_decode<kI, kMaxM, false, float, true>(
+                q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
+                shared_dn_scales, shared_gate_logit, gate_stride);
+        }
+    } else {
+        if (M == 1) {
+            launch_moe_down_decode<kI / 2, 1, false, float, true>(
+                q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
+                shared_dn_scales, shared_gate_logit, gate_stride);
+        } else {
+            launch_moe_down_decode<kI / 2, kMaxM, false, float, true>(
+                q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
+                shared_dn_scales, shared_gate_logit, gate_stride);
+        }
+    }
+}
+
+void moe_down_shared_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M,
+                                        const std::int32_t* idx, const float* wts,
+                                        const Nvfp4Experts& experts, const __nv_bfloat16* shared_h,
+                                        const std::uint8_t* shared_dn_codes,
+                                        const __nv_bfloat16* shared_dn_scales,
+                                        const float* shared_gate_logit, std::int32_t gate_stride,
+                                        float* y_out, cudaStream_t stream, std::int32_t tp) {
+    require(M >= 1 && M <= kMaxM, "moe_down_shared_partial_decode_f32: M must be in 1..8");
+    require(tp == 2, "moe_down_shared_partial_decode_f32: tp must be 2");
+    require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor &&
+                shared_h && shared_dn_codes && shared_dn_scales && shared_gate_logit && y_out,
+            "moe_down_shared_partial_decode_f32: null pointer");
+    auto& q = sycl_rt::queue(stream);
+    if (M == 1) {
+        launch_moe_down_decode<kI / 2, 1, true, float, true>(
+            q, act, M, idx, wts, experts, nullptr, nullptr, nullptr, y_out, shared_h,
+            shared_dn_codes, shared_dn_scales, shared_gate_logit, gate_stride);
+    } else {
+        launch_moe_down_decode<kI / 2, kMaxM, true, float, true>(
+            q, act, M, idx, wts, experts, nullptr, nullptr, nullptr, y_out, shared_h,
+            shared_dn_codes, shared_dn_scales, shared_gate_logit, gate_stride);
     }
 }
 

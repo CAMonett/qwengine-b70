@@ -1,0 +1,11 @@
+[2026-12-07 19:10:55.443] [info] loaded Qwen4-35B-A3B (tp=1 rank=0) in 6.85s: dense 2.20 GiB, experts 16.88 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-07 19:10:55.709] [info] runtime ready in 7.7 s: dense 2.20 GiB, NVFP4 experts 16.88 GiB, state 0.16 GiB, workspace 1.32 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off
+# Gated DeltaNet vs. Softmax Attention
+
+These are two fundamentally different approaches to sequence modeling. Let me break down the key differences across several dimensions.
+
+---
+
+## Softmax Attention (Transformer-style)
+
+The classic mechanism:

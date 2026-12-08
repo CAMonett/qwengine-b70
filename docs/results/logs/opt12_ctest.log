@@ -1,0 +1,19 @@
+Test project ~/qwengine-b70/build-bmg
+    Start 1: sycl_core
+1/7 Test #1: sycl_core ........................   Passed    5.59 sec
+    Start 2: nvfp4_moe
+2/7 Test #2: nvfp4_moe ........................   Passed    9.18 sec
+    Start 3: ple_and_kernels
+3/7 Test #3: ple_and_kernels ..................   Passed    6.10 sec
+    Start 4: text_and_spec
+4/7 Test #4: text_and_spec ....................   Passed    0.01 sec
+    Start 5: dflash2
+5/7 Test #5: dflash2 ..........................   Passed    8.35 sec
+    Start 6: tp2
+6/7 Test #6: tp2 ..............................   Passed    7.24 sec
+    Start 7: vision
+7/7 Test #7: vision ...........................   Passed    6.23 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Total Test time (real) =  42.71 sec

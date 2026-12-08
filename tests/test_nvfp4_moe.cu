@@ -504,6 +504,219 @@ void test_moe_router_route_fused() {
         require(max_lerr < 1e-4f && max_werr < 1e-5f, "moe_router_route_decode numeric mismatch");
     }
 }
+
+void test_moe_shared_fused() {
+    std::mt19937 rng(777);
+    std::uniform_int_distribution<int> nib_dist(0, 15);
+    std::uniform_int_distribution<int> exp_dist(4, 9);
+    std::uniform_int_distribution<int> man_dist(0, 7);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    std::uniform_real_distribution<float> sdist(0.01f, 0.08f);
+    auto rand_e4m3_scale = [&]() -> uint8_t {
+        return static_cast<uint8_t>((exp_dist(rng) << 3) | man_dist(rng));
+    };
+    auto rand_e4m3_weight = [&]() -> uint8_t {
+        return __nv_fp8_e4m3(fdist(rng) * 4.0f).__x;
+    };
+
+    for (int tp : {1, 2}) {
+        const int inter = kI / tp;
+        constexpr int kTestE = 16;
+
+        // NVFP4 routed expert weights (for first kTestE experts).
+        std::vector<uint8_t> h_w13(std::size_t(kTestE) * 2 * inter * (kH / 2));
+        std::vector<uint8_t> h_w13_s(std::size_t(kTestE) * 2 * inter * (kH / 16));
+        std::vector<float> h_w13_gf(kTestE), h_w13_uf(kTestE);
+        std::vector<uint8_t> h_w2(std::size_t(kTestE) * kH * (inter / 2));
+        std::vector<uint8_t> h_w2_s(std::size_t(kTestE) * kH * (inter / 16));
+        std::vector<float> h_w2_f(kTestE);
+
+        for (auto& b : h_w13) b = static_cast<uint8_t>(nib_dist(rng) | (nib_dist(rng) << 4));
+        for (auto& b : h_w13_s) b = rand_e4m3_scale();
+        for (auto& f : h_w13_gf) f = 0.002f + 0.003f * (fdist(rng) + 1.0f);
+        for (auto& f : h_w13_uf) f = 0.002f + 0.003f * (fdist(rng) + 1.0f);
+        for (auto& b : h_w2) b = static_cast<uint8_t>(nib_dist(rng) | (nib_dist(rng) << 4));
+        for (auto& b : h_w2_s) b = rand_e4m3_scale();
+        for (auto& f : h_w2_f) f = 0.002f + 0.003f * (fdist(rng) + 1.0f);
+
+        DeviceBuffer d_w13(h_w13.size()), d_w13_s(h_w13_s.size());
+        DeviceBuffer d_w13_gf(h_w13_gf.size() * sizeof(float));
+        DeviceBuffer d_w13_uf(h_w13_uf.size() * sizeof(float));
+        DeviceBuffer d_w2(h_w2.size()), d_w2_s(h_w2_s.size());
+        DeviceBuffer d_w2_f(h_w2_f.size() * sizeof(float));
+        CUDA_CHECK(cudaMemcpy(d_w13.p, h_w13.data(), d_w13.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w13_s.p, h_w13_s.data(), d_w13_s.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w13_gf.p, h_w13_gf.data(), d_w13_gf.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w13_uf.p, h_w13_uf.data(), d_w13_uf.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w2.p, h_w2.data(), d_w2.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w2_s.p, h_w2_s.data(), d_w2_s.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_w2_f.p, h_w2_f.data(), d_w2_f.bytes, cudaMemcpyHostToDevice));
+
+        Nvfp4Experts exp{};
+        exp.w13 = static_cast<const uint8_t*>(d_w13.p);
+        exp.w13_scale = static_cast<const uint8_t*>(d_w13_s.p);
+        exp.w13_gate_factor = static_cast<const float*>(d_w13_gf.p);
+        exp.w13_up_factor = static_cast<const float*>(d_w13_uf.p);
+        exp.w2 = static_cast<const uint8_t*>(d_w2.p);
+        exp.w2_scale = static_cast<const uint8_t*>(d_w2_s.p);
+        exp.w2_factor = static_cast<const float*>(d_w2_f.p);
+
+        // Shared FP8 weights: shared_gate_up [2*inter, kH], shared_down [kH, inter].
+        std::vector<uint8_t> h_sgu_c(std::size_t(2 * inter) * kH);
+        std::vector<__nv_bfloat16> h_sgu_s(2 * inter);
+        std::vector<uint8_t> h_sdn_c(std::size_t(kH) * inter);
+        std::vector<__nv_bfloat16> h_sdn_s(kH);
+        for (auto& b : h_sgu_c) b = rand_e4m3_weight();
+        for (auto& s : h_sgu_s) s = __float2bfloat16(sdist(rng));
+        for (auto& b : h_sdn_c) b = rand_e4m3_weight();
+        for (auto& s : h_sdn_s) s = __float2bfloat16(sdist(rng));
+
+        DeviceBuffer d_sgu_c(h_sgu_c.size()), d_sgu_s(h_sgu_s.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer d_sdn_c(h_sdn_c.size()), d_sdn_s(h_sdn_s.size() * sizeof(__nv_bfloat16));
+        CUDA_CHECK(cudaMemcpy(d_sgu_c.p, h_sgu_c.data(), d_sgu_c.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sgu_s.p, h_sgu_s.data(), d_sgu_s.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sdn_c.p, h_sdn_c.data(), d_sdn_c.bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sdn_s.p, h_sdn_s.data(), d_sdn_s.bytes, cudaMemcpyHostToDevice));
+
+        Fp8RowWeight w_sgu{static_cast<const uint8_t*>(d_sgu_c.p),
+                           static_cast<const __nv_bfloat16*>(d_sgu_s.p), 2 * inter, kH};
+        Fp8RowWeight w_sdn{static_cast<const uint8_t*>(d_sdn_c.p),
+                           static_cast<const __nv_bfloat16*>(d_sdn_s.p), kH, inter};
+
+        for (int M : {1, 4, 8}) {
+            std::vector<__nv_bfloat16> h_x(std::size_t(M) * kH);
+            std::vector<int32_t> h_idx(std::size_t(M) * kTopK);
+            std::vector<float> h_wts(std::size_t(M) * kTopK);
+            std::vector<float> h_router(std::size_t(M) * kRld, 0.0f);
+            std::vector<float> h_inj(std::size_t(M) * 4);
+            std::vector<float> h_X0(std::size_t(M) * 4 * kH);
+            for (auto& v : h_x) v = __float2bfloat16(fdist(rng) * 0.5f);
+            for (int t = 0; t < M; ++t) {
+                float wsum = 0.0f;
+                for (int k = 0; k < kTopK; ++k) {
+                    h_idx[t * kTopK + k] = (t * 3 + k * 2) % kTestE;
+                    h_wts[t * kTopK + k] = 0.05f + 0.1f * (k + 1);
+                    wsum += h_wts[t * kTopK + k];
+                }
+                for (int k = 0; k < kTopK; ++k) h_wts[t * kTopK + k] /= wsum;
+                h_router[t * kRld + kE] = fdist(rng);
+            }
+            for (auto& v : h_inj) v = 0.5f + 0.25f * fdist(rng);
+            for (auto& v : h_X0) v = fdist(rng);
+
+            DeviceBuffer d_x(h_x.size() * sizeof(__nv_bfloat16));
+            DeviceBuffer d_idx(h_idx.size() * sizeof(int32_t));
+            DeviceBuffer d_wts(h_wts.size() * sizeof(float));
+            DeviceBuffer d_router(h_router.size() * sizeof(float));
+            DeviceBuffer d_inj(h_inj.size() * sizeof(float));
+            CUDA_CHECK(cudaMemcpy(d_x.p, h_x.data(), d_x.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_idx.p, h_idx.data(), d_idx.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_wts.p, h_wts.data(), d_wts.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_router.p, h_router.data(), d_router.bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_inj.p, h_inj.data(), d_inj.bytes, cudaMemcpyHostToDevice));
+
+            DeviceBuffer d_act_ref(std::size_t(M) * kTopK * inter * sizeof(__nv_bfloat16));
+            DeviceBuffer d_act_got(std::size_t(M) * kTopK * inter * sizeof(__nv_bfloat16));
+            DeviceBuffer d_sh_ref(std::size_t(M) * inter * sizeof(__nv_bfloat16));
+            DeviceBuffer d_sh_got(std::size_t(M) * inter * sizeof(__nv_bfloat16));
+            DeviceBuffer d_ysh(std::size_t(M) * kH * sizeof(float));
+
+            // Reference unfused path.
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_x.p), M, w_sgu,
+                       linear_swiglu(static_cast<__nv_bfloat16*>(d_sh_ref.p)),
+                       nullptr, 0, nullptr);
+            linear_fp8(static_cast<const __nv_bfloat16*>(d_sh_ref.p), M, w_sdn,
+                       linear_shared_scale(static_cast<float*>(d_ysh.p),
+                                           static_cast<const float*>(d_router.p) + kE, kRld),
+                       nullptr, 0, nullptr);
+            moe_up_decode(static_cast<const __nv_bfloat16*>(d_x.p), M,
+                          static_cast<const int32_t*>(d_idx.p), exp,
+                          static_cast<__nv_bfloat16*>(d_act_ref.p), false, nullptr, tp);
+
+            // Fused up path.
+            moe_up_shared_decode(static_cast<const __nv_bfloat16*>(d_x.p), M,
+                                 static_cast<const int32_t*>(d_idx.p), exp, w_sgu.codes,
+                                 w_sgu.scales, static_cast<__nv_bfloat16*>(d_act_got.p),
+                                 static_cast<__nv_bfloat16*>(d_sh_got.p), nullptr, tp);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            {
+                std::vector<uint16_t> sh_r(std::size_t(M) * inter), sh_g(std::size_t(M) * inter);
+                CUDA_CHECK(cudaMemcpy(sh_r.data(), d_sh_ref.p, d_sh_ref.bytes, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(sh_g.data(), d_sh_got.p, d_sh_got.bytes, cudaMemcpyDeviceToHost));
+                int sh_diff = 0;
+                for (std::size_t i = 0; i < sh_r.size(); ++i) if (sh_r[i] != sh_g[i]) ++sh_diff;
+                if (M == 1) {
+                    std::cout << "  moe_up_shared tp=" << tp << " M=1 sh_bit_diffs=" << sh_diff << "\n";
+                }
+            }
+
+            if (tp == 1) {
+                DeviceBuffer d_X_ref(h_X0.size() * sizeof(float));
+                DeviceBuffer d_X_got(h_X0.size() * sizeof(float));
+                CUDA_CHECK(cudaMemcpy(d_X_ref.p, h_X0.data(), d_X_ref.bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_X_got.p, h_X0.data(), d_X_got.bytes, cudaMemcpyHostToDevice));
+
+                moe_down_combine_decode(static_cast<const __nv_bfloat16*>(d_act_ref.p), M,
+                                        static_cast<const int32_t*>(d_idx.p),
+                                        static_cast<const float*>(d_wts.p), exp,
+                                        static_cast<const float*>(d_ysh.p),
+                                        static_cast<const float*>(d_inj.p),
+                                        static_cast<float*>(d_X_ref.p), false, nullptr, 1);
+                moe_down_shared_combine_decode(static_cast<const __nv_bfloat16*>(d_act_got.p), M,
+                                               static_cast<const int32_t*>(d_idx.p),
+                                               static_cast<const float*>(d_wts.p), exp,
+                                               static_cast<const __nv_bfloat16*>(d_sh_got.p),
+                                               w_sdn.codes, w_sdn.scales,
+                                               static_cast<const float*>(d_router.p) + kE, kRld,
+                                               static_cast<const float*>(d_inj.p),
+                                               static_cast<float*>(d_X_got.p), nullptr, 1);
+                CUDA_CHECK(cudaDeviceSynchronize());
+
+                std::vector<float> h_ref(h_X0.size()), h_got(h_X0.size());
+                CUDA_CHECK(cudaMemcpy(h_ref.data(), d_X_ref.p, d_X_ref.bytes, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_got.data(), d_X_got.p, d_X_got.bytes, cudaMemcpyDeviceToHost));
+                double err_sq = 0.0, ref_sq = 0.0;
+                for (std::size_t i = 0; i < h_ref.size(); ++i) {
+                    const double d = double(h_got[i]) - double(h_ref[i]);
+                    err_sq += d * d;
+                    ref_sq += double(h_ref[i]) * double(h_ref[i]);
+                }
+                const double rel = std::sqrt(err_sq / ref_sq);
+                std::cout << "  moe_shared_fused tp=1 M=" << M << " rel_rmse=" << rel << "\n";
+                require(rel < 2e-3, "moe_shared_fused tp=1 mismatch vs unfused");
+            } else {
+                DeviceBuffer d_y_ref(std::size_t(M) * kH * sizeof(float));
+                DeviceBuffer d_y_got(std::size_t(M) * kH * sizeof(float));
+
+                moe_down_partial_decode_f32(static_cast<const __nv_bfloat16*>(d_act_ref.p), M,
+                                            static_cast<const int32_t*>(d_idx.p),
+                                            static_cast<const float*>(d_wts.p), exp,
+                                            static_cast<const float*>(d_ysh.p),
+                                            static_cast<float*>(d_y_ref.p), false, nullptr, 2);
+                moe_down_shared_partial_decode_f32(
+                    static_cast<const __nv_bfloat16*>(d_act_got.p), M,
+                    static_cast<const int32_t*>(d_idx.p), static_cast<const float*>(d_wts.p), exp,
+                    static_cast<const __nv_bfloat16*>(d_sh_got.p), w_sdn.codes, w_sdn.scales,
+                    static_cast<const float*>(d_router.p) + kE, kRld,
+                    static_cast<float*>(d_y_got.p), nullptr, 2);
+                CUDA_CHECK(cudaDeviceSynchronize());
+
+                std::vector<float> h_ref(std::size_t(M) * kH), h_got(std::size_t(M) * kH);
+                CUDA_CHECK(cudaMemcpy(h_ref.data(), d_y_ref.p, d_y_ref.bytes, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_got.data(), d_y_got.p, d_y_got.bytes, cudaMemcpyDeviceToHost));
+                double err_sq = 0.0, ref_sq = 0.0;
+                for (std::size_t i = 0; i < h_ref.size(); ++i) {
+                    const double d = double(h_got[i]) - double(h_ref[i]);
+                    err_sq += d * d;
+                    ref_sq += double(h_ref[i]) * double(h_ref[i]);
+                }
+                const double rel = std::sqrt(err_sq / ref_sq);
+                std::cout << "  moe_shared_fused tp=2 M=" << M << " rel_rmse=" << rel << "\n";
+                require(rel < 2e-3, "moe_shared_fused tp=2 mismatch vs unfused");
+            }
+        }
+    }
+}
 #endif
 
 }  // namespace
@@ -513,6 +726,7 @@ int main() {
     test_nvfp4_moe_decode_and_prefill();
 #if defined(QWENGINE_SYCL)
     test_moe_router_route_fused();
+    test_moe_shared_fused();
 #endif
     test_quantizers();
     std::cout << "PASS\n";

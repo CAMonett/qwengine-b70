@@ -193,6 +193,17 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                                            ws.moe_decode.idx, ws.moe_decode.wts,
                                            ws.moe_decode.route_done, s);
             });
+            us["13_moe_up_shared_x40"] += timer.measure_us(s, [&] {
+                k::moe_up_shared_decode(ws.mix, T, ws.moe_decode.idx, L.experts,
+                                        L.moe.shared_gate_up.codes, L.moe.shared_gate_up.scales,
+                                        ws.moe_decode.act, ws.shared_h, s, 1);
+            });
+            us["14_moe_down_shared_x40"] += timer.measure_us(s, [&] {
+                k::moe_down_shared_combine_decode(
+                    ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts, L.experts,
+                    ws.shared_h, L.moe.shared_down.codes, L.moe.shared_down.scales,
+                    ws.router + dims::kExperts, dims::kRouterRows, ws.inj, ws.X, s, 1);
+            });
 #else
             us["11a_router_gemv_x40"] += timer.measure_us(s, [&] {
                 dense_bf16(ws.mix, L.moe.router, k::linear_store_f32(ws.router));
@@ -200,7 +211,6 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
             us["11b_moe_route_x40"] += timer.measure_us(s, [&] {
                 k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts, s);
             });
-#endif
             us["12_moe_shared_x40"] += timer.measure_us(s, [&] {
                 dense_fp8(ws.mix, L.moe.shared_gate_up, k::linear_swiglu(ws.shared_h));
                 dense_fp8(ws.shared_h, L.moe.shared_down,
@@ -213,6 +223,7 @@ void profile_step_breakdown(ModelRuntime& rt, int32_t T, int iters) {
                 k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts,
                                            L.experts, ws.y_shared, ws.inj, ws.X, false, s);
             });
+#endif
         }
 
         us["15_final_mixer"] += timer.measure_us(s, [&] {

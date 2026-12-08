@@ -64,6 +64,32 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
 void moe_router_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* router_w, std::int32_t M,
                              float* router_logits, std::int32_t* idx, float* wts,
                              std::uint32_t* done_counter, cudaStream_t stream);
+
+// Fused routed NVFP4 gate/up+SwiGLU + FP8 shared_gate_up+SwiGLU in a single kernel launch.
+// Eliminates the separate shared_gate_up launch and aux-stream fork/join barriers.
+void moe_up_shared_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* idx,
+                          const Nvfp4Experts& experts, const std::uint8_t* shared_gu_codes,
+                          const __nv_bfloat16* shared_gu_scales, __nv_bfloat16* act,
+                          __nv_bfloat16* shared_h, cudaStream_t stream, std::int32_t tp = 1);
+
+// Fused routed NVFP4 down + FP8 shared_down (SharedScale) + 4-stream GR write (TP1) or FP32
+// partial output (TP2). Eliminates the separate shared_down launch and y_shared global round-trip.
+void moe_down_shared_combine_decode(const __nv_bfloat16* act, std::int32_t M,
+                                    const std::int32_t* idx, const float* wts,
+                                    const Nvfp4Experts& experts, const __nv_bfloat16* shared_h,
+                                    const std::uint8_t* shared_dn_codes,
+                                    const __nv_bfloat16* shared_dn_scales,
+                                    const float* shared_gate_logit, std::int32_t gate_stride,
+                                    const float* inj, float* X, cudaStream_t stream,
+                                    std::int32_t tp = 1);
+
+void moe_down_shared_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M,
+                                        const std::int32_t* idx, const float* wts,
+                                        const Nvfp4Experts& experts, const __nv_bfloat16* shared_h,
+                                        const std::uint8_t* shared_dn_codes,
+                                        const __nv_bfloat16* shared_dn_scales,
+                                        const float* shared_gate_logit, std::int32_t gate_stride,
+                                        float* y_out, cudaStream_t stream, std::int32_t tp = 2);
 #endif
 
 // Routed expert gate/up + SwiGLU: x bf16 [M][2048] -> act bf16 [M][8][512 / tp].

@@ -326,19 +326,55 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
 #if defined(QWENGINE_SYCL)
         k::moe_router_route_decode(ws.mix, w.router.data, T, ws.router, ws.moe_decode.idx,
                                    ws.moe_decode.wts, ws.moe_decode.route_done, s);
+        if (!ctx_.dense_bf16 && ctx_.fp8_path != k::Fp8LinearPath::A8) {
+            k::moe_up_shared_decode(ws.mix, T, ws.moe_decode.idx, exp, w.shared_gate_up.codes,
+                                    w.shared_gate_up.scales, ws.moe_decode.act, ws.shared_h, s, tp);
+            if (tp == 2) {
+                float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1);
+                k::moe_down_shared_partial_decode_f32(
+                    ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts, exp, ws.shared_h,
+                    w.shared_down.codes, w.shared_down.scales, ws.router + dims::kExperts,
+                    dims::kRouterRows, partial, s, tp);
+                ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X, s);
+            } else {
+                k::moe_down_shared_combine_decode(
+                    ws.moe_decode.act, T, ws.moe_decode.idx, ws.moe_decode.wts, exp, ws.shared_h,
+                    w.shared_down.codes, w.shared_down.scales, ws.router + dims::kExperts,
+                    dims::kRouterRows, ws.inj, target_X, s, 1);
+            }
+        } else {
+            const cudaStream_t aux    = fork_aux(io, s);
+            const cudaStream_t shared = aux ? aux : s;
+            dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
+            dense(ws.shared_h, T, w.shared_down,
+                  k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts,
+                                         dims::kRouterRows),
+                  shared);
+            k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s,
+                             tp);
+            if (aux) join_aux(s);
+            if (tp == 2) {
+                float* partial = ctx_.comm->partial_f32(ctx_.tp_rank, /*slot=*/1);
+                k::moe_down_partial_decode_f32(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                               ws.moe_decode.wts, exp, ws.y_shared, partial,
+                                               /*pdl=*/false, s, tp);
+                ctx_.comm->allreduce_gr_write_f32(ctx_.tp_rank, /*slot=*/1, T, ws.inj, target_X, s);
+            } else {
+                k::moe_down_combine_decode(ws.moe_decode.act, T, ws.moe_decode.idx,
+                                           ws.moe_decode.wts, exp, ws.y_shared, ws.inj, target_X,
+                                           /*pdl=*/!ablate_mlp, s, 1);
+            }
+        }
 #else
         dense(ws.mix, T, w.router, k::linear_store_f32(ws.router), s);
-#endif
         const cudaStream_t aux    = fork_aux(io, s);
         const cudaStream_t shared = aux ? aux : s;
         dense(ws.mix, T, w.shared_gate_up, k::linear_swiglu(ws.shared_h), shared);
         dense(ws.shared_h, T, w.shared_down,
               k::linear_shared_scale(ws.y_shared, ws.router + dims::kExperts, dims::kRouterRows),
               shared);
-#if !defined(QWENGINE_SYCL)
         k::moe_route_decode(ws.router, dims::kRouterRows, T, ws.moe_decode.idx, ws.moe_decode.wts,
                             s);
-#endif
         k::moe_up_decode(ws.mix, T, ws.moe_decode.idx, exp, ws.moe_decode.act, /*pdl=*/true, s, tp);
         if (aux) join_aux(s);
         if (tp == 2) {
@@ -352,6 +388,7 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
                                        exp, ws.y_shared, ws.inj, target_X, /*pdl=*/!ablate_mlp, s,
                                        1);
         }
+#endif
     }
     if (ablate_mlp) {
         step_ablate_delta_add(
