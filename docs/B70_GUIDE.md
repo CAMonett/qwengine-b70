@@ -122,7 +122,7 @@ You can explicitly override either with an environment variable (or in `~/.confi
 
 ### Speculative Decoding (`--spec`)
 - **`--spec dflash` (default when `--dflash-dir` is passed):** Best all-around choice on `--tp 2`. On realistic 1,200-token code and JSON generation ([results/05_dflash2_structured.md](results/05_dflash2_structured.md)), TP2 DFlash2 measured **`4.98–5.31` tokens/round** and **`314.7–335.9 tok/s`** (**`2.34×–2.50×`** faster than `--spec none`), and `196.4 tok/s` (`3.20 tok/round`) on structured Markdown. On short README continuation (`qwengine-bench` `pp512+tg128`), acceptance is much lower (`0.79–1.12 tok/round`).
-- **`--spec none`:** Best for low-acceptance prose or single-GPU `--tp 1` (`125.09 tok/s` TP1, `147.40 tok/s` TP2 on `qwengine-bench`), and saves `~0.6 GiB` VRAM.
+- **`--spec none`:** Best for low-acceptance prose or single-GPU `--tp 1` (`128.69 tok/s` TP1, `154.30 tok/s` TP2 on `qwengine-bench`), and saves `~0.6 GiB` VRAM.
 - **`--dflash-full-head`:** Uses the full 248K `lm_head` instead of the 32K draft head + 512 supplement; slower, only needed for diagnostics.
 
 ### KV Cache & Context Budget (Dual B70, `--tp 2`)
@@ -153,21 +153,21 @@ Fixed VRAM on Rank 0 (with DFlash2 + `--prefill-chunk 4096`): **`~12.5 GiB`** (`
 
 ## Verified Performance on Dual Arc Pro B70 (PCIe P2P)
 
-Measured on `Qwen4-35B-A3B-NVFP4` (`k8v8`, dense `fp8`, `--ctx 8192`, zero env vars, `daeb1da` — full logs in [results/](results/)):
+Measured on `Qwen4-35B-A3B-NVFP4` (`k8v8`, dense `fp8`, `--ctx 8192`, zero env vars, `3043ed1` — full logs in [results/](results/)):
 
 ### `qwengine-bench` (`pp512 + tg128`, 3 reps)
 | Config | Prefill tok/s | Decode tok/s | Draft a/r | VRAM / GPU |
 |---|---:|---:|---:|---:|
-| **1× B70 (`--tp 1 --spec none`)** | `1,234.8` | **`125.09 tok/s`** | — | `20.47 GiB` |
-| **2× B70 (`--tp 2 --spec none`)** | `1,857.4` | **`147.40 tok/s`** | — | `10.88 GiB` |
-| **2× B70 (`--tp 2 --spec dflash`)** | `1,844.2` | **`129.80 tok/s`** | `0.79` | `11.49 GiB` |
+| **1× B70 (`--tp 1 --spec none`)** | `1,144.6` | **`128.69 tok/s`** | — | `20.47 GiB` |
+| **2× B70 (`--tp 2 --spec none`)** | `1,890.1` | **`154.30 tok/s`** | — | `10.88 GiB` |
+| **2× B70 (`--tp 2 --spec dflash`)** | `1,872.1` | **`160.91 tok/s`** | `1.19` | `11.49 GiB` |
 
 ### `qwengine-profile` (Steady-State Step Latency)
-- **TP1 `T=1` decode (`--no-mtp`):** `7.97 ms/step` (**`125.44 tok/s`**)
-- **TP1 `T=8` verify + DFlash2:** `16.90 ms/step` (**`59.18 steps/s`**)
-- **TP2 `T=1` decode (`--no-mtp`):** `6.78 ms/step` (**`147.51 tok/s`**)
-- **TP2 `T=1` + DFlash2:** `8.11 ms/step` (**`123.35 steps/s`**)
-- **TP2 `T=8` verify + DFlash2:** `13.30 ms/step` (**`75.22 steps/s`**)
+- **TP1 `T=1` decode (`--no-mtp`):** `7.73 ms/step` (**`129.34 tok/s`**)
+- **TP1 `T=8` verify + DFlash2:** `16.76 ms/step` (**`59.68 steps/s`**)
+- **TP2 `T=1` decode (`--no-mtp`):** `6.45 ms/step` (**`155.06 tok/s`**)
+- **TP2 `T=1` + DFlash2:** `7.78 ms/step` (**`128.59 steps/s`**)
+- **TP2 `T=8` verify + DFlash2:** `13.07 ms/step` (**`76.51 steps/s`**)
 
 ### Code & Structured Generation (`TP=2`, 1,200 tokens, [results/05_dflash2_structured.md](results/05_dflash2_structured.md))
 - **C++20 / Python / JSON (`--spec dflash`):** **`314.7–335.9 tok/s`** (`4.98–5.31 tok/round`, `2.34×–2.50×` over `--spec none`)
@@ -199,7 +199,7 @@ Run the micro-profiler:
   --tp 2 --ctx 8192 --pos 256 --iters 5 --no-mtp
 ```
 
-Run all 6 GPU unit tests (`sycl_core`, `nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`):
+Run all 7 GPU unit tests (`sycl_core`, `nvfp4_moe`, `ple_and_kernels`, `text_and_spec`, `dflash2`, `tp2`, `vision`):
 
 ```bash
 bash setup.sh --test
@@ -259,7 +259,7 @@ ninja -C ./build-bmg -j "$(nproc)" qwengine-profile
 - **`intel-b70-opt`:** Adds BMG/PCIe-specific Bucket 2 tuning on top of Bucket 1:
   - PCIe posted-write Push-then-Signal TP2 P2P all-reduce (`kArWg=1024`, `p2p_comm_sycl.cpp`)
   - Fused register-direct `gr_norm_down` (`T<=3`), fused XMX DPAS `GrMix` (`T>=3`), and per-shape XMX/Split-K thresholds (`gr_sycl.cpp`, `linear_sycl.cpp`)
-  - Zero-SLM batch-2 `M=1` and `c16_e1` O(1)-dedup `M=2..8` NVFP4 MoE decode (`moe_sycl.cpp`)
+  - Fused `router + 32-bit moe_route_decode`, balanced `moe_up_shared_decode` + inline `moe_down_shared`, zero-SLM batch-2 `M=1`, and `c16_e1` O(1)-dedup `M=2..8` NVFP4 MoE decode (`moe_sycl.cpp`)
   - Single-WG (`1024`-thread) head-fused GDN decode & verify (`gdn_sycl.cpp`)
   - Auto-selected eager TP1 / command-graph TP2 dispatch policy (`sycl_runtime.cpp`, `step_graph.cpp`)
 

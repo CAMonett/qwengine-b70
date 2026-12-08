@@ -8,7 +8,7 @@ This is the **Intel Arc Pro B70 / Battlemage** port of [`satellitedown/qwengine`
 > - [docs/INSTALL_VARIANTS.md](docs/INSTALL_VARIANTS.md) — **canonical install guide per model variant** (default stock NVFP4, NVFP4 abliterated, FP8/FP8-abliterated, and offline quick-install)
 > - [docs/MODELS_AND_CONFIG.md](docs/MODELS_AND_CONFIG.md) — pulling models with `hf-pull`, switching Qwen4 variants, and all config directives (`~/.config/qwengine-b70/env`)
 > - [docs/B70_GUIDE.md](docs/B70_GUIDE.md) — tuning, context/VRAM sizing, benchmarks, and build details
-> - [docs/results/](docs/results/) — optimization reports and raw measurement logs (`01`–`10`)
+> - [docs/results/](docs/results/) — optimization reports and raw measurement logs (`01`–`12`)
 > - [config/qwengine-b70.env.example](config/qwengine-b70.env.example) — annotated configuration template
 
 ---
@@ -18,7 +18,7 @@ This is the **Intel Arc Pro B70 / Battlemage** port of [`satellitedown/qwengine`
 - **Direct Hugging Face safetensors loading (NVFP4 & block-128 FP8)**: Zero offline repack step; supports `RadixArk` / `Integral-Inference` / `satellitedown` NVFP4 checkpoints as well as block-128 FP8-E4M3 Qwen4 checkpoints (quantized FP8→NVFP4 on GPU at load). Keeps all 40 layers of NVFP4 routed experts, FP8-row dense weights, and optional 5-layer **DFlash2** drafter in VRAM (`~11.5 GiB/GPU` on dual B70 at 8K ctx, `~13.2 GiB/GPU` at 128K ctx), while `mmap`-ing the `19.07 GiB` FP8-E4M3 PLE n-gram table directly from host RAM via Level Zero external pointer import.
 - **Intel Xe2 `SG16` + XMX DPAS kernels**:
   - Single-launch register-direct fused `gr_norm_down` (`T <= 3`), per-shape tuned `SG16` Split-K GEMV (`T <= 3`), and fused XMX DPAS `GrMix` epilogue (`T >= 3`) on `8×16×16` BF16→FP32 `joint_matrix`.
-  - Zero-SLM batch-2 `M=1` and `c16_e1` O(1)-dedup `M=2..8` NVFP4 MoE decode kernels (`moe_sycl.cpp`).
+  - Fused `router + 32-bit moe_route_decode`, balanced `moe_up_shared_decode` + inline `moe_down_shared` (eliminating `160` aux-stream barriers/step), zero-SLM batch-2 `M=1`, and `c16_e1` O(1)-dedup `M=2..8` NVFP4 MoE decode kernels (`moe_sycl.cpp`).
   - Single-workgroup (`1024`-thread) head-fused GDN `gating + recurrence + out_norm` for decode (`T=1`) and verify (`T=1..16`, 2 total barriers, barrier-free token loop).
 - **Dual-B70 Tensor Parallelism (`--tp 2 --devices 0,1`) over PCIe P2P**: Single-process, zero-MPI/zero-oneCCL P2P communicator using **PCIe posted-write Push-then-Signal** (`kArWg=1024`, eliminating PCIe non-posted reads across all 80 per-step all-reduces) with deterministic fixed-order `rank0 + rank1` summation. TP2 matches TP1 within kernel tolerance (MoE prefill relative error ~`2.9e-3` in `ctest`; P2P all-reduce `max_err` ~`2.4e-7`), not bit-identical.
 - **Smart B70 SYCL graph policy**: Automatically uses fast Level Zero V2 eager dispatch on `--tp 1` (`+5–8%` faster) and dual-GPU SYCL command graphs on `--tp 2`, with `QW_SYCL_GRAPH=0|1` override.
@@ -33,23 +33,23 @@ This is the **Intel Arc Pro B70 / Battlemage** port of [`satellitedown/qwengine`
 
 Measured on `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (`--kv k8v8`, `--dense fp8`, `--ctx 8192`, `--prefill-chunk 4096`, **zero environment variables**):
 
-### `qwengine-bench` (`pp512 + tg128`, 3 reps, `daeb1da`)
+### `qwengine-bench` (`pp512 + tg128`, 3 reps, `3043ed1`)
 | Config | Prefill tok/s | Decode tok/s | Draft a/r | VRAM / GPU |
 |---|---:|---:|---:|---:|
-| **1× B70 (`--tp 1 --spec none`)** | `1,234.8 ± 2.0` | **`125.09 ± 0.09`** | — | `20.47 GiB` |
-| **2× B70 (`--tp 2 --spec none`)** | `1,857.4 ± 2.9` | **`147.40 ± 0.13`** | — | `10.88 GiB` |
-| **2× B70 (`--tp 2 --spec dflash`)** | `1,844.2 ± 1.0` | **`129.80 ± 0.28`** | `0.79` | `11.49 GiB` |
+| **1× B70 (`--tp 1 --spec none`)** | `1,144.6 ± 152.3` | **`128.69 ± 0.10`** | — | `20.47 GiB` |
+| **2× B70 (`--tp 2 --spec none`)** | `1,890.1 ± 0.7` | **`154.30 ± 0.01`** | — | `10.88 GiB` |
+| **2× B70 (`--tp 2 --spec dflash`)** | `1,872.1 ± 6.3` | **`160.91 ± 0.14`** | `1.19` | `11.49 GiB` |
 
 *(On realistic 1,200-token code and JSON generation in [docs/results/05_dflash2_structured.md](docs/results/05_dflash2_structured.md), TP2 DFlash2 measured **`314.7–335.9 tok/s`** at **`4.98–5.31 tokens/round`** — `2.34×–2.50×` faster than `--spec none` — and `196.4 tok/s` / `3.20 tok/round` on structured Markdown. On the Intel Battlemage server prompt, TP2 DFlash2 measured `162.9 tok/s` on stock NVFP4, `150.4 tok/s` on FP8-abliterated, and `147.5 tok/s` on NVFP4-abliterated.)*
 
-### `qwengine-profile` (Steady-State Step Latency, `daeb1da`)
+### `qwengine-profile` (Steady-State Step Latency, `3043ed1`)
 | Mode | Step Latency | Throughput |
 |---|---:|---:|
-| **1× B70 `T=1` decode (`--no-mtp`)** | `7.97 ms` | **`125.44 tok/s`** |
-| **1× B70 `T=8` verify + DFlash2** | `16.90 ms` | **`59.18 steps/s`** |
-| **2× B70 `T=1` decode (`--no-mtp`)** | `6.78 ms` | **`147.51 tok/s`** |
-| **2× B70 `T=1` + DFlash2** | `8.11 ms` | **`123.35 steps/s`** |
-| **2× B70 `T=8` verify + DFlash2** | `13.30 ms` | **`75.22 steps/s`** |
+| **1× B70 `T=1` decode (`--no-mtp`)** | `7.73 ms` | **`129.34 tok/s`** |
+| **1× B70 `T=8` verify + DFlash2** | `16.76 ms` | **`59.68 steps/s`** |
+| **2× B70 `T=1` decode (`--no-mtp`)** | `6.45 ms` | **`155.06 tok/s`** |
+| **2× B70 `T=1` + DFlash2** | `7.78 ms` | **`128.59 steps/s`** |
+| **2× B70 `T=8` verify + DFlash2** | `13.07 ms` | **`76.51 steps/s`** |
 
 Greedy outputs are bit-exact across speculative modes within the same tensor-parallel setting (`TP1` `--spec none`/`mtp`/`dflash` and `QW_SYCL_GRAPH=1`; `TP2` `--spec none`/`dflash` and `QW_SYCL_GRAPH=1`; 48/48 tokens). `TP1` and `TP2` token streams are not identical (see [docs/results/04_reference_numerics.md](docs/results/04_reference_numerics.md) for per-layer divergence analysis). See [docs/results/](docs/results/) for full logs.
 
