@@ -29,13 +29,26 @@ struct FrontendOptions {
     // Empty selects <tokenizer_dir>/chat_template.jinja.
     std::filesystem::path chat_template_path;
     std::uint32_t max_context = 131072;
+    VisionMediaOptions vision_media;
 };
 
 struct PreparedImageSpan {
+    // For images: first <|image_pad|> offset and merged token count.
+    // For videos: span_begin..span_end covering all timestamp + vision_start + video_pad +
+    // vision_end tokens, with per-temporal-pair <|video_pad|> starts in `frame_token_offsets`.
     std::int32_t token_offset = 0;
     std::int32_t token_count  = 0;
     std::size_t image_index   = 0;
+    bool is_video             = false;
+    std::vector<std::int32_t> frame_token_offsets;
+    std::uint64_t content_hash = 0;
 };
+
+// Computes the exact 64-token APC page salt for a post-prompt decode page `page_idx` whose
+// tokens sit at 1D positions shifted by `mrope_pos_delta` (returns 0 when `mrope_pos_delta == 0`).
+[[nodiscard]] std::uint64_t compute_decode_page_salt(std::int32_t page_idx,
+                                                     std::int32_t mrope_pos_delta,
+                                                     std::int32_t page_tokens = 64) noexcept;
 
 // Fully prepared prompt text (engine-independent).
 struct PreparedText {
@@ -43,7 +56,10 @@ struct PreparedText {
     std::vector<TokenId> token_ids;
     std::vector<io::PreprocessedImage> images;
     std::vector<PreparedImageSpan> image_spans;
-    bool starts_in_reasoning = false;
+    // Per-64-token-page multimodal content + 3D M-RoPE salt (0 for pure-text standard-1D pages).
+    std::vector<std::uint64_t> page_salts;
+    std::int32_t mrope_pos_delta = 0;
+    bool starts_in_reasoning     = false;
     // Present iff the request declared tools; drives the streaming tool-call decoder.
     std::shared_ptr<const ToolCallOutputContract> tool_call_output;
     bool allow_prefix_reuse = true;

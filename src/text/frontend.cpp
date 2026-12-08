@@ -4,6 +4,7 @@
 #include "text/frontend.h"
 
 #include "core/model_dims.h"
+#include "io/video_preprocess.h"
 #include "text/chat_template.h"
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <stdexcept>
 
@@ -171,7 +173,130 @@ void validate(const ResolvedSamplingParameters& sampling) {
         throw std::invalid_argument("frequency_penalty must be in [-2,2]");
 }
 
+struct Pos3D {
+    std::int32_t t = 0;
+    std::int32_t h = 0;
+    std::int32_t w = 0;
+};
+
+struct SaltMediaRange {
+    std::int32_t token_begin   = 0;
+    std::int32_t token_end     = 0;
+    std::uint64_t content_hash = 0;
+};
+
+constexpr std::uint64_t splitmix64(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+std::uint64_t hash_pos3d(Pos3D p) noexcept {
+    std::uint64_t h = splitmix64(static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.t)));
+    h = splitmix64(h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.h)) << 1));
+    h = splitmix64(h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(p.w)) << 2));
+    return h;
+}
+
+std::uint64_t compute_page_salt_impl(std::int32_t page_idx, std::span<const Pos3D> positions,
+                                     std::span<const SaltMediaRange> media_ranges,
+                                     std::int32_t page_tokens) noexcept {
+    const std::int32_t p0 = page_idx * page_tokens;
+    const std::int32_t p1 = p0 + page_tokens;
+    bool all_standard_1d  = true;
+    for (std::int32_t k = 0; k < page_tokens; ++k) {
+        const std::int32_t idx = p0 + k;
+        const Pos3D p          = positions[std::size_t(k)];
+        if (p.t != idx || p.h != idx || p.w != idx) {
+            all_standard_1d = false;
+            break;
+        }
+    }
+    bool any_media = false;
+    for (const SaltMediaRange& ms : media_ranges) {
+        if (ms.token_begin < p1 && ms.token_end > p0) {
+            any_media = true;
+            break;
+        }
+    }
+    if (all_standard_1d && !any_media) {
+        return 0ULL;
+    }
+
+    std::uint64_t h = splitmix64(0x766973696f6e5047ULL ^ static_cast<std::uint64_t>(page_idx));
+    for (std::int32_t k = 0; k < page_tokens; ++k) {
+        h = splitmix64(h ^ hash_pos3d(positions[std::size_t(k)]));
+    }
+    for (const SaltMediaRange& ms : media_ranges) {
+        if (ms.token_begin < p1 && ms.token_end > p0) {
+            h = splitmix64(h ^ ms.content_hash);
+            h = splitmix64(h ^ (static_cast<std::uint64_t>(ms.token_begin) << 32) ^
+                           static_cast<std::uint64_t>(static_cast<std::uint32_t>(ms.token_end)));
+        }
+    }
+    return h == 0 ? 1ULL : h;
+}
+
+io::ImagePreprocessOptions make_image_opts(const VisionMediaOptions& vm) noexcept {
+    io::ImagePreprocessOptions opt;
+    opt.min_pixels = vm.min_pixels;
+    opt.max_pixels = vm.max_pixels;
+    return opt;
+}
+
+io::VideoPreprocessOptions make_video_opts(const VisionMediaOptions& vm) noexcept {
+    io::VideoPreprocessOptions opt;
+    opt.target_fps       = vm.video_fps;
+    opt.min_frames       = vm.min_frames;
+    opt.max_frames       = vm.max_frames;
+    opt.frame_min_pixels = vm.video_min_pixels;
+    opt.frame_max_pixels = vm.video_max_pixels;
+    opt.max_media_bytes  = vm.max_media_bytes;
+    return opt;
+}
+
+io::PreprocessedImage preprocess_media_part(const ChatContentPart& part,
+                                            const VisionMediaOptions& vm) {
+    if (part.kind == ChatContentPart::Kind::Image) {
+        const auto opt = make_image_opts(vm);
+        if (!part.image_bytes.empty()) {
+            if (part.image_bytes.size() > vm.max_media_bytes) {
+                throw std::invalid_argument("image payload exceeds max_media_bytes");
+            }
+            return io::preprocess_image_bytes(part.image_bytes.data(), part.image_bytes.size(), opt);
+        }
+        return io::load_and_preprocess_image(part.image_url, opt, vm.max_media_bytes);
+    }
+    if (part.kind == ChatContentPart::Kind::Video) {
+        const auto vopt = make_video_opts(vm);
+        if (!part.video_frames.empty()) {
+            return io::preprocess_video_frame_urls(part.video_frames, vopt, part.video_fps);
+        }
+        if (!part.video_bytes.empty()) {
+            if (part.video_bytes.size() > vm.max_media_bytes) {
+                throw std::invalid_argument("video payload exceeds max_media_bytes");
+            }
+            return io::preprocess_video_container(part.video_bytes, vopt, part.video_fps);
+        }
+        return io::load_and_preprocess_video(part.video_url, vopt, part.video_fps);
+    }
+    throw std::invalid_argument("unsupported media part kind");
+}
+
 } // namespace
+
+std::uint64_t compute_decode_page_salt(std::int32_t page_idx, std::int32_t mrope_pos_delta,
+                                       std::int32_t page_tokens) noexcept {
+    if (mrope_pos_delta == 0) return 0ULL;
+    const std::int32_t p0 = page_idx * page_tokens;
+    std::uint64_t h       = splitmix64(0x766973696f6e5047ULL ^ static_cast<std::uint64_t>(page_idx));
+    for (std::int32_t k = 0; k < page_tokens; ++k) {
+        const std::int32_t v = p0 + k + mrope_pos_delta;
+        h = splitmix64(h ^ hash_pos3d(Pos3D{v, v, v}));
+    }
+    return h == 0 ? 1ULL : h;
+}
 
 class Frontend::Impl {
 public:
@@ -183,7 +308,8 @@ public:
                   ? dir / "generation_config.json"
                   : dir.parent_path() / "generation_config.json",
               kMaxResourceBytes)),
-          max_context(options.max_context) {
+          max_context(options.max_context),
+          vision_media(options.vision_media) {
         if (max_context == 0) throw std::invalid_argument("frontend max_context must be nonzero");
         validate_tokenizer_config(
             parse_resource_json(tokenizer_config_json, "tokenizer_config.json"));
@@ -245,6 +371,7 @@ public:
     ModelSamplingDefaults sampling = kQwen4SamplingDefaults;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::uint32_t max_context = 0;
+    VisionMediaOptions vision_media;
 };
 
 Frontend Frontend::load(const std::filesystem::path& tokenizer_dir, FrontendOptions options) {
@@ -265,21 +392,24 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     result.tool_call_output = build_tool_call_output_contract(input.options.tool_jsons,
                                                               !input.options.tool_jsons.empty());
 
-    // Decode & preprocess any image parts in message order before rendering/tokenization.
+    // Decode & preprocess any image/video parts in message order before rendering/tokenization.
     for (const auto& msg : input.messages) {
         for (const auto& part : msg.parts) {
-            if (part.kind != ChatContentPart::Kind::Image) continue;
-            check_preparation_control(control, "image preprocessing");
+            if (part.kind != ChatContentPart::Kind::Image &&
+                part.kind != ChatContentPart::Kind::Video) {
+                continue;
+            }
+            const bool is_video = part.kind == ChatContentPart::Kind::Video;
+            check_preparation_control(control, is_video ? "video preprocessing" : "image preprocessing");
             try {
-                if (!part.image_bytes.empty()) {
-                    result.images.push_back(io::preprocess_image_bytes(
-                        part.image_bytes.data(), part.image_bytes.size()));
-                } else {
-                    result.images.push_back(io::load_and_preprocess_image(part.image_url));
-                }
+                result.images.push_back(preprocess_media_part(part, impl_->vision_media));
+            } catch (const RequestError&) {
+                throw;
             } catch (const std::exception& error) {
                 throw RequestError(RequestErrorKind::InvalidRequest,
-                                   std::string("invalid image input: ") + error.what());
+                                   std::string(is_video ? "invalid video input: "
+                                                        : "invalid image input: ") +
+                                       error.what());
             }
         }
     }
@@ -297,39 +427,149 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
         }
         result.token_ids = std::move(raw_ids);
     } else {
-        std::size_t total_extra = 0;
+        std::size_t est_tokens = raw_ids.size();
         for (const auto& img : result.images) {
-            total_extra += static_cast<std::size_t>(img.num_merged_tokens()) - 1U;
+            est_tokens += static_cast<std::size_t>(img.num_merged_tokens()) +
+                          static_cast<std::size_t>(img.grid_t) * 16U;
         }
         std::vector<TokenId> expanded;
-        expanded.reserve(raw_ids.size() + total_extra);
+        std::vector<Pos3D> mrope_positions;
+        std::vector<SaltMediaRange> salt_ranges;
+        expanded.reserve(est_tokens);
+        mrope_positions.reserve(est_tokens);
         result.image_spans.reserve(result.images.size());
-        std::size_t img_idx = 0;
-        for (const TokenId tok : raw_ids) {
-            if (tok == dims::kImagePadToken && img_idx < result.images.size()) {
-                const std::int32_t count = result.images[img_idx].num_merged_tokens();
-                const auto offset        = static_cast<std::int32_t>(expanded.size());
-                if (expanded.size() + static_cast<std::size_t>(count) > impl_->max_context) {
-                    throw_context_length_exceeded(
-                        expanded.size() + static_cast<std::size_t>(count), impl_->max_context);
-                }
-                expanded.insert(expanded.end(), static_cast<std::size_t>(count),
-                                dims::kImagePadToken);
-                result.image_spans.push_back(PreparedImageSpan{offset, count, img_idx});
-                ++img_idx;
-            } else {
-                expanded.push_back(tok);
-                if (expanded.size() > impl_->max_context) {
-                    throw_context_length_exceeded(expanded.size(), impl_->max_context);
-                }
+        salt_ranges.reserve(result.images.size());
+
+        auto push_text = [&](TokenId tok, std::int32_t& cur) {
+            if (expanded.size() + 1U > impl_->max_context) {
+                throw_context_length_exceeded(expanded.size() + 1U, impl_->max_context);
             }
+            expanded.push_back(tok);
+            mrope_positions.push_back(Pos3D{cur, cur, cur});
+            ++cur;
+        };
+
+        std::size_t img_idx = 0;
+        std::int32_t cur    = 0;
+        std::size_t i       = 0;
+        while (i < raw_ids.size()) {
+            const bool is_media_triplet =
+                (i + 2 < raw_ids.size()) &&
+                raw_ids[i] == dims::kVisionStartToken &&
+                raw_ids[i + 2] == dims::kVisionEndToken &&
+                (raw_ids[i + 1] == dims::kImagePadToken ||
+                 raw_ids[i + 1] == dims::kVideoPadToken);
+
+            if (!is_media_triplet) {
+                push_text(raw_ids[i], cur);
+                ++i;
+                continue;
+            }
+
+            if (img_idx >= result.images.size()) {
+                throw RequestError(
+                    RequestErrorKind::InvalidRequest,
+                    "media placeholder mismatch: chat template produced more placeholders than inputs");
+            }
+            const bool marker_is_video    = (raw_ids[i + 1] == dims::kVideoPadToken);
+            const io::PreprocessedImage& m = result.images[img_idx];
+            if (m.is_video != marker_is_video) {
+                throw RequestError(
+                    RequestErrorKind::InvalidRequest,
+                    "media placeholder modality mismatch between chat template and inputs");
+            }
+            const std::int32_t h_m = m.grid_h / 2;
+            const std::int32_t w_m = m.grid_w / 2;
+            if (m.grid_t <= 0 || h_m <= 0 || w_m <= 0 || (m.grid_h % 2) != 0 ||
+                (m.grid_w % 2) != 0) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "invalid preprocessed media grid");
+            }
+
+            const std::int32_t span_begin = static_cast<std::int32_t>(expanded.size());
+            const TokenId pad_id          = m.is_video ? dims::kVideoPadToken : dims::kImagePadToken;
+            PreparedImageSpan span;
+            span.image_index  = img_idx;
+            span.is_video     = m.is_video;
+            span.content_hash = m.content_hash;
+            if (m.is_video) {
+                span.frame_token_offsets.reserve(static_cast<std::size_t>(m.grid_t));
+            }
+
+            std::int32_t first_pad_offset = 0;
+            for (std::int32_t f = 0; f < m.grid_t; ++f) {
+                if (m.is_video) {
+                    const double ts = (static_cast<std::size_t>(f) < m.frame_timestamps.size())
+                                          ? m.frame_timestamps[std::size_t(f)]
+                                          : static_cast<double>(f);
+                    char ts_buf[64];
+                    std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts);
+                    const std::vector<TokenId> ts_tokens = impl_->tokenizer->encode(ts_buf);
+                    for (TokenId tok : ts_tokens) {
+                        push_text(tok, cur);
+                    }
+                }
+
+                push_text(dims::kVisionStartToken, cur);
+
+                const std::int32_t pad_off   = static_cast<std::int32_t>(expanded.size());
+                const std::int32_t pad_count = h_m * w_m;
+                if (f == 0) first_pad_offset = pad_off;
+                if (m.is_video) span.frame_token_offsets.push_back(pad_off);
+                if (expanded.size() + static_cast<std::size_t>(pad_count) > impl_->max_context) {
+                    throw_context_length_exceeded(
+                        expanded.size() + static_cast<std::size_t>(pad_count), impl_->max_context);
+                }
+                for (std::int32_t r = 0; r < h_m; ++r) {
+                    for (std::int32_t c = 0; c < w_m; ++c) {
+                        expanded.push_back(pad_id);
+                        mrope_positions.push_back(Pos3D{cur, cur + r, cur + c});
+                    }
+                }
+                cur += std::max(h_m, w_m);
+
+                push_text(dims::kVisionEndToken, cur);
+            }
+
+            const std::int32_t span_end = static_cast<std::int32_t>(expanded.size());
+            if (m.is_video) {
+                span.token_offset = span_begin;
+                span.token_count  = span_end - span_begin;
+            } else {
+                span.token_offset = first_pad_offset;
+                span.token_count  = m.num_merged_tokens();
+            }
+            result.image_spans.push_back(std::move(span));
+            salt_ranges.push_back(SaltMediaRange{span_begin, span_end, m.content_hash});
+            ++img_idx;
+            i += 3;
         }
         if (img_idx != result.images.size()) {
             throw RequestError(RequestErrorKind::InvalidRequest,
-                               "image placeholder mismatch between chat template and inputs (" +
+                               "media placeholder mismatch between chat template and inputs (" +
                                    std::to_string(img_idx) + " vs " +
                                    std::to_string(result.images.size()) + ")");
         }
+
+        std::int32_t max_pos = -1;
+        for (const Pos3D& p : mrope_positions) {
+            max_pos = std::max({max_pos, p.t, p.h, p.w});
+        }
+        result.mrope_pos_delta =
+            (max_pos + 1) - static_cast<std::int32_t>(expanded.size());
+
+        constexpr std::int32_t kPageTokens = 64;
+        const std::int32_t num_pages =
+            static_cast<std::int32_t>(expanded.size()) / kPageTokens;
+        result.page_salts.resize(static_cast<std::size_t>(num_pages), 0ULL);
+        for (std::int32_t pg = 0; pg < num_pages; ++pg) {
+            const auto pos_slice = std::span<const Pos3D>(mrope_positions)
+                                       .subspan(static_cast<std::size_t>(pg) * kPageTokens,
+                                                static_cast<std::size_t>(kPageTokens));
+            result.page_salts[std::size_t(pg)] =
+                compute_page_salt_impl(pg, pos_slice, salt_ranges, kPageTokens);
+        }
+
         result.token_ids = std::move(expanded);
     }
 
@@ -343,26 +583,47 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     check_preparation_control(control, "prompt preparation");
-    std::size_t extra_image_tokens = 0;
+    std::size_t extra_media_tokens = 0;
     for (const auto& msg : input.messages) {
         for (const auto& part : msg.parts) {
-            if (part.kind != ChatContentPart::Kind::Image) continue;
-            check_preparation_control(control, "image preprocessing");
+            if (part.kind != ChatContentPart::Kind::Image &&
+                part.kind != ChatContentPart::Kind::Video) {
+                continue;
+            }
+            const bool is_video = part.kind == ChatContentPart::Kind::Video;
+            check_preparation_control(control, is_video ? "video preprocessing" : "image preprocessing");
             try {
-                const io::PreprocessedImage img =
-                    !part.image_bytes.empty()
-                        ? io::preprocess_image_bytes(part.image_bytes.data(),
-                                                     part.image_bytes.size())
-                        : io::load_and_preprocess_image(part.image_url);
-                extra_image_tokens += static_cast<std::size_t>(img.num_merged_tokens()) - 1U;
+                const io::PreprocessedImage m = preprocess_media_part(part, impl_->vision_media);
+                if (m.is_video) {
+                    // Replace 3-token triplet [<|vision_start|>, <|video_pad|>, <|vision_end|>]
+                    // with grid_t blocks of [ts_tokens..., <|vision_start|>, h_m*w_m pads, <|vision_end|>].
+                    std::size_t expanded_len =
+                        static_cast<std::size_t>(m.num_merged_tokens()) +
+                        static_cast<std::size_t>(m.grid_t) * 2U;
+                    for (std::int32_t f = 0; f < m.grid_t; ++f) {
+                        const double ts = (static_cast<std::size_t>(f) < m.frame_timestamps.size())
+                                              ? m.frame_timestamps[std::size_t(f)]
+                                              : static_cast<double>(f);
+                        char ts_buf[64];
+                        std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts);
+                        expanded_len += impl_->tokenizer->encode(ts_buf).size();
+                    }
+                    extra_media_tokens += expanded_len - 3U;
+                } else {
+                    extra_media_tokens += static_cast<std::size_t>(m.num_merged_tokens()) - 1U;
+                }
+            } catch (const RequestError&) {
+                throw;
             } catch (const std::exception& error) {
                 throw RequestError(RequestErrorKind::InvalidRequest,
-                                   std::string("invalid image input: ") + error.what());
+                                   std::string(is_video ? "invalid video input: "
+                                                        : "invalid image input: ") +
+                                       error.what());
             }
         }
     }
     const RenderedChat rendered = impl_->render(input, control);
-    const auto count            = impl_->encode(rendered, SIZE_MAX).size() + extra_image_tokens;
+    const auto count            = impl_->encode(rendered, SIZE_MAX).size() + extra_media_tokens;
     check_preparation_control(control, "tokenization");
     return static_cast<std::uint32_t>(
         std::min<std::size_t>(count, std::numeric_limits<std::uint32_t>::max()));

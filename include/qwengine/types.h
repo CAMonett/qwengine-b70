@@ -72,6 +72,17 @@ struct SpeculativeOptions {
     std::uint32_t max_lookup_drafts = 0;
 };
 
+struct VisionMediaOptions {
+    std::int64_t min_pixels       = 65536;
+    std::int64_t max_pixels       = 1048576;
+    std::int64_t video_min_pixels = 65536;
+    std::int64_t video_max_pixels = 262144;
+    double video_fps              = 2.0;
+    std::int32_t min_frames       = 4;
+    std::int32_t max_frames       = 64;
+    std::size_t max_media_bytes   = 64ULL * 1024ULL * 1024ULL;
+};
+
 struct EngineOptions {
     std::filesystem::path model_dir;
     // Optional DFlash2 block-diffusion draft checkpoint directory.
@@ -99,6 +110,7 @@ struct EngineOptions {
     bool dense_bf16          = false;
     // Load the Qwen4 Vision Transformer (model.visual.*) when present in the checkpoint (~852 MiB).
     bool vision              = true;
+    VisionMediaOptions vision_media;
     std::uint32_t snapshots  = 6;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
@@ -270,11 +282,16 @@ struct ChatContentPart {
     enum class Kind : std::uint8_t {
         Text,
         Image,
+        Video,
     };
     Kind kind = Kind::Text;
     std::string text;                      // Kind::Text
     std::string image_url;                 // Kind::Image: data:...;base64,..., file://..., or path
     std::vector<std::uint8_t> image_bytes; // Kind::Image: optional raw encoded image bytes
+    std::string video_url;                 // Kind::Video: data:...;base64,..., file://..., or path
+    std::vector<std::uint8_t> video_bytes; // Kind::Video: optional raw encoded container bytes
+    std::vector<std::string> video_frames; // Kind::Video: frame-array form (list of image URLs)
+    std::optional<double> video_fps;       // Kind::Video: optional per-video FPS override
 };
 
 struct ChatMessage {

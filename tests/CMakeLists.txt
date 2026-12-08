@@ -79,6 +79,7 @@ if(TARGET qwengine_kernels_vision AND TARGET qwengine_kernels_head AND TARGET qw
     qwengine_kernels_head
     qwengine_kernels_qsa
     qwengine_io
+    qwengine_text
     qwengine_serve_protocol
     qwengine_core
     CUDA::cudart)

@@ -229,7 +229,9 @@ private:
         std::int32_t prompt_len         = 0;
         std::int32_t reused             = 0;
         std::int32_t prefill_pos        = 0;
-        std::int32_t first_image_offset = std::numeric_limits<std::int32_t>::max();
+        bool has_media                  = false;
+        std::int32_t mrope_pos_delta    = 0;
+        std::vector<std::uint64_t> page_salts;
         std::int32_t registered_pages   = 0;
         std::uint64_t last_page_hash    = 0;
         std::vector<std::int32_t> pages;
@@ -255,7 +257,9 @@ private:
             prompt_len         = 0;
             reused             = 0;
             prefill_pos        = 0;
-            first_image_offset = std::numeric_limits<std::int32_t>::max();
+            has_media          = false;
+            mrope_pos_delta    = 0;
+            page_salts.clear();
             registered_pages   = 0;
             last_page_hash     = 0;
             pages.clear();
@@ -329,7 +333,8 @@ Engine::Impl::Impl(EngineOptions engine_options)
           try {
               return text::Frontend::load(
                   resolve_tokenizer_dir(options.model_dir),
-                  text::FrontendOptions{options.chat_template_path, options.max_context});
+                  text::FrontendOptions{options.chat_template_path, options.max_context,
+                                        options.vision_media});
           } catch (const std::exception& error) {
               throw StartupError(std::string("cannot load the model tokenizer: ") + error.what());
           }
@@ -617,8 +622,7 @@ bool Engine::Impl::ensure_slot_pages(ActiveSlot& s, std::int32_t needed_pages) {
 }
 
 void Engine::Impl::register_completed_pages(ActiveSlot& s, std::int32_t committed_pos) {
-    const std::int32_t safe_pos  = std::min(committed_pos, s.first_image_offset);
-    const std::int32_t completed = safe_pos / engine::kPageTokens;
+    const std::int32_t completed = committed_pos / engine::kPageTokens;
     if (completed <= s.registered_pages) return;
     bool pt_dirty = false;
     for (std::int32_t lp = s.registered_pages; lp < completed; ++lp) {
@@ -627,11 +631,19 @@ void Engine::Impl::register_completed_pages(ActiveSlot& s, std::int32_t committe
             lp >= static_cast<std::int32_t>(s.pages.size())) {
             break;
         }
+        std::uint64_t salt = 0ULL;
+        if (s.has_media) {
+            if (static_cast<std::size_t>(lp) < s.page_salts.size()) {
+                salt = s.page_salts[std::size_t(lp)];
+            } else {
+                salt = text::compute_decode_page_salt(lp, s.mrope_pos_delta, engine::kPageTokens);
+            }
+        }
         std::uint64_t h          = 0;
         const std::int32_t canon = pool_->register_complete_page(
             s.last_page_hash,
             std::span<const std::int32_t>(s.seq).subspan(off, std::size_t(engine::kPageTokens)),
-            s.pages[std::size_t(lp)], &h);
+            s.pages[std::size_t(lp)], &h, salt);
         if (canon != s.pages[std::size_t(lp)]) {
             s.pages[std::size_t(lp)] = canon;
             pt_dirty                 = true;
@@ -643,7 +655,12 @@ void Engine::Impl::register_completed_pages(ActiveSlot& s, std::int32_t committe
 }
 
 void Engine::Impl::maybe_save_checkpoint(ActiveSlot& s, std::int32_t pos, std::int32_t next_token) {
-    if (!pool_ || pos <= 0 || (pos % engine::kPageTokens) != 0 || pos > s.first_image_offset) return;
+    if (!pool_ || pos <= 0 || (pos % engine::kPageTokens) != 0) return;
+    if (s.rq) {
+        for (const auto& sp : s.rq->prompt.image_spans) {
+            if (pos > sp.token_offset && pos < sp.token_offset + sp.token_count) return;
+        }
+    }
     const std::int32_t num_p = pos / engine::kPageTokens;
     if (s.registered_pages < num_p || static_cast<std::int32_t>(s.pages.size()) < num_p) return;
     const std::size_t snap_bytes = rt_->snapshot_bytes();
@@ -777,21 +794,12 @@ void Engine::Impl::admit_waiting_slots() {
 
         const auto& prompt = front->prompt.token_ids;
         const auto n       = static_cast<std::int32_t>(prompt.size());
-        std::int32_t first_img_off = std::numeric_limits<std::int32_t>::max();
-        for (const auto& sp : front->prompt.image_spans) {
-            first_img_off = std::min(first_img_off, sp.token_offset);
-        }
-        // Check prefix cache match (text-only prefix strictly before any image span) before
+        // Check prefix cache match (content-hashed via page_salts for multimodal prompts) before
         // deciding whether page budget permits admission.
         engine::PagePool::PrefixMatch match;
         if (n > 0 && n < capacity && front->prompt.allow_prefix_reuse &&
             front->options.execution.allow_prefix_reuse) {
-            const std::size_t match_limit =
-                std::min<std::size_t>(prompt.size(), static_cast<std::size_t>(first_img_off));
-            if (match_limit > 0) {
-                match = pool_->match_prefix(
-                    std::span<const std::int32_t>(prompt).subspan(0, match_limit), mtp_enabled_);
-            }
+            match = pool_->match_prefix(prompt, mtp_enabled_, front->prompt.page_salts);
         }
         const std::int32_t total_prompt_pages =
             (n + engine::kPageTokens - 1) / engine::kPageTokens;
@@ -816,7 +824,9 @@ void Engine::Impl::admit_waiting_slots() {
         s.clear_request();
         s.rq                                = front;
         s.t_begin                           = t_begin;
-        s.first_image_offset                = first_img_off;
+        s.has_media                         = !front->prompt.images.empty();
+        s.mrope_pos_delta                   = front->prompt.mrope_pos_delta;
+        s.page_salts                        = front->prompt.page_salts;
         s.result.prompt                     = front->summary;
         s.result.thinking.configured_budget = front->options.execution.thinking.budget;
         s.result.speculative.backend        = options.speculative.backend;
@@ -828,8 +838,8 @@ void Engine::Impl::admit_waiting_slots() {
             if (!front->prompt.images.empty() && !rt_->has_vision()) {
                 throw RequestError(
                     RequestErrorKind::InvalidRequest,
-                    "image inputs require the vision encoder, which is not loaded (checkpoint has "
-                    "no model.visual.* weights or --no-vision was set)");
+                    "image/video inputs require the vision encoder, which is not loaded "
+                    "(checkpoint has no model.visual.* weights or --no-vision was set)");
             }
             if (n >= capacity) {
                 throw RequestError(RequestErrorKind::ContextLengthExceeded,
@@ -930,33 +940,75 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
 
         if (!s.rq->prompt.image_spans.empty()) {
             // Vision prompts run through ModelRuntime::prefill() so ViT encoding and 3D M-RoPE
-            // coordinates stay aligned across chunks without splitting image spans.
+            // coordinates stay aligned without splitting image/video spans. Split at the last
+            // safe 64-token page boundary (outside any media span) so a content-hashed checkpoint
+            // is saved for subsequent prefix reuse (skipping ViT on cache hits).
             const std::int32_t needed_pages =
                 (n + engine::kPageTokens - 1) / engine::kPageTokens;
             if (!ensure_slot_pages(s, needed_pages)) {
                 throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                    "paged KV pool exhausted during vision prefill");
             }
-            std::vector<model::ImageSpan> suffix_images;
-            for (const auto& sp : s.rq->prompt.image_spans) {
-                if (sp.token_offset >= s.prefill_pos) {
-                    suffix_images.push_back(model::ImageSpan{
-                        .token_offset = sp.token_offset - s.prefill_pos,
-                        .token_count  = sp.token_count,
-                        .image        = &s.rq->prompt.images[sp.image_index],
-                    });
+            auto inside_media_span = [&](std::int32_t pos) {
+                for (const auto& sp : s.rq->prompt.image_spans) {
+                    if (pos > sp.token_offset && pos < sp.token_offset + sp.token_count) {
+                        return true;
+                    }
                 }
-            }
+                return false;
+            };
+            auto build_spans = [&](std::int32_t seg_begin, std::int32_t seg_end) {
+                std::vector<model::ImageSpan> out;
+                for (const auto& sp : s.rq->prompt.image_spans) {
+                    if (sp.token_offset >= seg_begin &&
+                        sp.token_offset + sp.token_count <= seg_end) {
+                        model::ImageSpan ms;
+                        ms.token_offset = sp.token_offset - seg_begin;
+                        ms.token_count  = sp.token_count;
+                        ms.image        = &s.rq->prompt.images[sp.image_index];
+                        if (!sp.frame_token_offsets.empty()) {
+                            ms.frame_token_offsets.reserve(sp.frame_token_offsets.size());
+                            for (std::int32_t foff : sp.frame_token_offsets) {
+                                ms.frame_token_offsets.push_back(foff - seg_begin);
+                            }
+                        }
+                        out.push_back(std::move(ms));
+                    }
+                }
+                return out;
+            };
             model::PrefillHooks hooks;
             hooks.after_chunk = [&](std::int32_t position) {
                 push_slot_progress(s, position);
                 if (s.rq->cancelled.load() && position < n) throw PrefillCancelled{position};
             };
+            std::int32_t ckpt_pos = ((n - 1) / engine::kPageTokens) * engine::kPageTokens;
+            while (ckpt_pos > s.prefill_pos && inside_media_span(ckpt_pos)) {
+                ckpt_pos -= engine::kPageTokens;
+            }
             const std::int32_t start_pos = s.prefill_pos;
             try {
-                rt_->prefill(
-                    std::span<const std::int32_t>(prompt).subspan(std::size_t(start_pos)), &hooks,
-                    std::nullopt, s.slot_id, suffix_images);
+                if (ckpt_pos > s.prefill_pos) {
+                    const auto seg_spans = build_spans(s.prefill_pos, ckpt_pos);
+                    rt_->prefill(std::span<const std::int32_t>(prompt).subspan(
+                                     std::size_t(s.prefill_pos),
+                                     std::size_t(ckpt_pos - s.prefill_pos)),
+                                 &hooks, prompt[std::size_t(ckpt_pos)], s.slot_id, seg_spans);
+                    s.prefill_pos = ckpt_pos;
+                    register_completed_pages(s, ckpt_pos);
+                    maybe_save_checkpoint(s, ckpt_pos, prompt[std::size_t(ckpt_pos)]);
+                }
+                if (s.prefill_pos < n) {
+                    const auto tail_spans = build_spans(s.prefill_pos, n);
+                    rt_->prefill(std::span<const std::int32_t>(prompt).subspan(
+                                     std::size_t(s.prefill_pos)),
+                                 &hooks, std::nullopt, s.slot_id, tail_spans);
+                    s.prefill_pos = n;
+                    register_completed_pages(s, n);
+                    if (n % engine::kPageTokens == 0 && !mtp_enabled_) {
+                        maybe_save_checkpoint(s, n, -1);
+                    }
+                }
             } catch (const PrefillCancelled& cancelled) {
                 local_.computed_prefill_tokens +=
                     std::uint64_t(std::max<std::int32_t>(0, cancelled.position - start_pos));
@@ -971,9 +1023,7 @@ void Engine::Impl::step_prefill_slot(ActiveSlot& s) {
                 rq->finish(std::move(result));
                 return;
             }
-            s.prefill_pos = n;
             local_.computed_prefill_tokens += std::uint64_t(n - start_pos);
-            register_completed_pages(s, n);
         } else {
             const std::int32_t max_ch = rt_->options().prefill_chunk;
             const std::int32_t rem    = n - s.prefill_pos;
@@ -1425,7 +1475,7 @@ void Engine::Impl::process(RequestState& rq) {
     if (!rq.prompt.images.empty() && !rt_->has_vision()) {
         throw RequestError(
             RequestErrorKind::InvalidRequest,
-            "image inputs require the vision encoder, which is not loaded (checkpoint has no "
+            "image/video inputs require the vision encoder, which is not loaded (checkpoint has no "
             "model.visual.* weights or --no-vision was set)");
     }
     if (n >= capacity) {
@@ -1605,11 +1655,17 @@ void Engine::Impl::process(RequestState& rq) {
         std::vector<model::ImageSpan> suffix_images;
         for (const auto& sp : rq.prompt.image_spans) {
             if (sp.token_offset >= reused) {
-                suffix_images.push_back(model::ImageSpan{
-                    .token_offset = sp.token_offset - reused,
-                    .token_count  = sp.token_count,
-                    .image        = &rq.prompt.images[sp.image_index],
-                });
+                model::ImageSpan ms;
+                ms.token_offset = sp.token_offset - reused;
+                ms.token_count  = sp.token_count;
+                ms.image        = &rq.prompt.images[sp.image_index];
+                if (!sp.frame_token_offsets.empty()) {
+                    ms.frame_token_offsets.reserve(sp.frame_token_offsets.size());
+                    for (std::int32_t foff : sp.frame_token_offsets) {
+                        ms.frame_token_offsets.push_back(foff - reused);
+                    }
+                }
+                suffix_images.push_back(std::move(ms));
             }
         }
         try {

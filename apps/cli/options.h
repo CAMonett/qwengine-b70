@@ -19,6 +19,7 @@ struct Options {
     EngineOptions engine;
     std::string prompt;
     std::vector<std::string> images;
+    std::vector<std::string> videos;
     std::filesystem::path messages_path;
 
     std::uint32_t max_new = 512;

@@ -184,22 +184,29 @@ qwengine::PromptInput to_prompt_input(const GenerationRequest& request,
             message.tool_calls.push_back(qwengine::ToolCall{call.id, call.name, call.arguments_json});
         }
 
-        // Preserve interleaved text/image part order when images are present; otherwise keep
-        // fast plain-string concatenation for text-only messages.
-        bool has_images = false;
+        // Preserve interleaved text/image/video part order when media parts are present; otherwise
+        // keep fast plain-string concatenation for text-only messages.
+        bool has_media = false;
         for (const ContentPart& part : turn.content) {
-            if (part.type_raw == "image_url") {
-                has_images = true;
+            if (part.kind != qwengine::ChatContentPart::Kind::Text) {
+                has_media = true;
                 break;
             }
         }
-        if (has_images) {
+        if (has_media) {
             message.parts.reserve(turn.content.size());
             for (const ContentPart& part : turn.content) {
-                if (part.type_raw == "image_url") {
+                if (part.kind == qwengine::ChatContentPart::Kind::Image) {
                     message.parts.push_back(qwengine::ChatContentPart{
                         .kind      = qwengine::ChatContentPart::Kind::Image,
                         .image_url = part.image_url,
+                    });
+                } else if (part.kind == qwengine::ChatContentPart::Kind::Video) {
+                    message.parts.push_back(qwengine::ChatContentPart{
+                        .kind         = qwengine::ChatContentPart::Kind::Video,
+                        .video_url    = part.video_url,
+                        .video_frames = part.video_frames,
+                        .video_fps    = part.video_fps,
                     });
                 } else {
                     message.parts.push_back(qwengine::ChatContentPart{

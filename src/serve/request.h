@@ -44,9 +44,13 @@ struct RequestLimits {
 };
 
 struct ContentPart {
+    ChatContentPart::Kind kind = ChatContentPart::Kind::Text;
     std::string text;
-    std::string image_url; // non-empty when type_raw == "image_url"
-    std::string type_raw;  // original wire "type" string for diagnostics
+    std::string image_url; // non-empty when kind == Image
+    std::string video_url; // non-empty when kind == Video (container URL/path)
+    std::vector<std::string> video_frames; // non-empty when kind == Video (frame URL array)
+    std::optional<double> video_fps;       // optional per-part video fps override
+    std::string type_raw;                  // original wire "type" string for diagnostics
 };
 
 struct ToolDefinition {

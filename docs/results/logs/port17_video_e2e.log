@@ -1,0 +1,28 @@
+ORACLE: {"clip_2s_10fps_indices": [0, 6, 12, 19], "clip_2s_10fps_timestamps": ["<0.3 seconds>", "<1.5 seconds>"], "clip_3s_10fps_indices": [0, 5, 11, 17, 23, 29], "clip_3s_10fps_timestamps": ["<0.2 seconds>", "<1.4 seconds>", "<2.6 seconds>"]}
+
+=== 1. CLI --video (TP2, greedy, red->blue .mp4) ===
+CLI stdout (chunk=4096): The video begins with a solid red screen and then transitions to a solid blue screen.
+CLI info: [2026-12-08 01:32:34.695] [info] vision_encode: 1 media item(s), 512 patches -> 128 visual tokens in 74.3 ms
+CLI info: prompt tokens               197
+CLI info: reused prompt tokens        0
+CLI info: prefill speed               584.3 tok/s
+CLI info: decode speed                137.5 tok/s
+CLI stdout (chunk=192):  red, blue
+
+=== 2. Server --tp 2 --parallel 4 (port 18091) ===
+Req1 (Clip A cold, prompt_tokens=197): red, blue
+Req2 (Clip A cached): red, blue
+Req3 (Clip B same-shape, prompt_tokens=197): green, yellow
+Req4 (frame-array red->green): 1. red
+2. green
+Req5 (remote URL guard, HTTP 400): {'error': {'code': 'invalid_request', 'message': 'invalid video input: media: remote HTTP(S) URLs are not fetched by qwengine; pass a base64 data URL or local file path', 'param': 'messages', 'type': 'invalid_request_error'}}
+Req6 (image red): red
+
+=== Server Vision & Prefix Cache Log Lines ===
+  [2026-12-08 01:33:01.696] [info] vision_encode: 1 media item(s), 512 patches -> 128 visual tokens in 69.6 ms
+  [2026-12-08 01:33:02.424] [info] vision_encode: 1 media item(s), 512 patches -> 128 visual tokens in 32.6 ms
+  [2026-12-08 01:33:02.647] [info] vision_encode: 1 media item(s), 512 patches -> 128 visual tokens in 26.1 ms
+  [2026-12-08 01:33:02.923] [info] vision_encode: 1 media item(s), 256 patches -> 64 visual tokens in 50.8 ms
+  [2026-12-08 01:33:02.147] [info] slot 0 reused 192 tokens from prefix cache
+
+ALL VIDEO E2E & ORACLE CHECKS PASSED!

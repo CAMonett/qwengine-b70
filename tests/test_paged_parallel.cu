@@ -159,6 +159,51 @@ void test_page_pool() {
     CHECK_TRUE(pool.checkpoints_occupied() == 0, "evicting pages invalidated checkpoints");
     pool.release_pages(all6);
     CHECK_TRUE(pool.free_pages() == 6, "all 6 pages freed");
+
+    // Salted multimodal / video prefix caching: identical token IDs with matching salt hit,
+    // while differing content-hash salt on page 1 misses page 1 (keeps pure-text page 0 only!).
+    {
+        int32_t vp0 = pool.alloc_page();
+        int32_t vp1 = pool.alloc_page();
+        CHECK_TRUE(vp0 >= 0 && vp1 >= 0, "alloc salted pages");
+        const std::array<uint64_t, 2> salts_a{0ULL, 0x1122334455667788ULL};
+        const std::array<uint64_t, 2> salts_b{0ULL, 0x8877665544332211ULL};
+        uint64_t vh0 = 0, vh1 = 0;
+        int32_t vc0 = pool.register_complete_page(0, std::span<const int32_t>(seqA).subspan(0, 64),
+                                                  vp0, &vh0, salts_a[0]);
+        int32_t vc1 = pool.register_complete_page(vh0, std::span<const int32_t>(seqA).subspan(64, 64),
+                                                  vp1, &vh1, salts_a[1]);
+        std::array<int32_t, 1> vpp1{vc0};
+        std::array<int32_t, 2> vpp2{vc0, vc1};
+        CHECK_TRUE(pool.store_checkpoint(vh0, 64, seqA[64], hist, vpp1,
+                                         [](void* p) { std::memset(p, 0x33, 256); }, 256),
+                   "store salted ckpt 64");
+        CHECK_TRUE(pool.store_checkpoint(vh1, 128, seqA[128], hist, vpp2,
+                                         [](void* p) { std::memset(p, 0x44, 256); }, 256),
+                   "store salted ckpt 128");
+
+        // Same video (same tokens + same salts_a) -> hits both pages (pos 128).
+        auto hit_same = pool.match_prefix(seqA, /*mtp_mode=*/false, salts_a);
+        CHECK_TRUE(hit_same.matched_pages == 2 && hit_same.position == 128,
+                   "salted match hits same video at pos 128");
+
+        // Different video of identical dimensions (same tokens, different salt on page 1)
+        // -> hits pure-text page 0 (pos 64) and MISSES video page 1 (zero collision!).
+        auto hit_diff = pool.match_prefix(seqA, /*mtp_mode=*/false, salts_b);
+        CHECK_TRUE(hit_diff.matched_pages == 1 && hit_diff.position == 64,
+                   "different video salt must not collide on page 1");
+
+        // Unsalted text-only lookup -> matches page 0 (salt 0) and misses salted page 1.
+        auto hit_text = pool.match_prefix(seqA, /*mtp_mode=*/false);
+        CHECK_TRUE(hit_text.matched_pages == 1 && hit_text.position == 64,
+                   "unsalted lookup must not collide with salted video page 1");
+
+        std::array<int32_t, 2> rel_v{vc0, vc1};
+        pool.release_pages(rel_v);
+        pool.clear_cache();
+        CHECK_TRUE(pool.free_pages() == 6, "salted pages cleared cleanly");
+    }
+
     std::printf("  PASS\n");
 }
 

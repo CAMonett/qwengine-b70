@@ -21,6 +21,16 @@ inline std::uint16_t f32_to_bf16_rn(float f) noexcept {
     return static_cast<std::uint16_t>(u >> 16);
 }
 
+std::uint64_t splitmix64(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+constexpr std::int64_t kMaxRawDecodedPixels = 256LL * 1024LL * 1024LL;
+constexpr std::int32_t kMaxImageDim         = 32768;
+
 std::uint64_t fnv1a_64(const std::uint8_t* data, std::size_t size) noexcept {
     std::uint64_t h = 14695981039346656037ULL;
     for (std::size_t i = 0; i < size; ++i) {
@@ -176,7 +186,186 @@ std::pair<std::int32_t, std::int32_t> smart_resize(std::int32_t height, std::int
     return {static_cast<std::int32_t>(h_bar), static_cast<std::int32_t>(w_bar)};
 }
 
+inline std::uint8_t clamp_u8(float v) noexcept {
+    if (v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return static_cast<std::uint8_t>(std::lrintf(v));
+}
+
 }  // namespace
+
+std::pair<std::int32_t, std::int32_t> smart_resize_dims(std::int32_t height, std::int32_t width,
+                                                        std::int32_t factor,
+                                                        std::int64_t min_pixels,
+                                                        std::int64_t max_pixels) {
+    return smart_resize(height, width, factor, min_pixels, max_pixels);
+}
+
+RgbFrame decode_image_to_rgb8(const std::uint8_t* data, std::size_t size) {
+    if (!data || size == 0) {
+        throw std::invalid_argument("decode_image_to_rgb8: empty image data");
+    }
+    int w = 0, h = 0, comp = 0;
+    if (!stbi_info_from_memory(data, static_cast<int>(size), &w, &h, &comp)) {
+        const char* reason = stbi_failure_reason();
+        throw std::invalid_argument(std::string("image header parse failed: ") +
+                                    (reason ? reason : "unsupported format"));
+    }
+    if (w <= 0 || h <= 0 || w > kMaxImageDim || h > kMaxImageDim ||
+        static_cast<std::int64_t>(w) * static_cast<std::int64_t>(h) > kMaxRawDecodedPixels) {
+        throw std::invalid_argument("image dimensions out of bounds");
+    }
+    unsigned char* raw = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, 3);
+    if (!raw) {
+        const char* reason = stbi_failure_reason();
+        throw std::invalid_argument(std::string("image decode failed: ") +
+                                    (reason ? reason : "unknown error"));
+    }
+    RgbFrame frame;
+    frame.width  = w;
+    frame.height = h;
+    const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 3u;
+    frame.rgb.assign(raw, raw + n);
+    stbi_image_free(raw);
+    return frame;
+}
+
+RgbFrame resize_rgb8_bicubic_u8(const RgbFrame& src, std::int32_t dst_w, std::int32_t dst_h) {
+    if (src.width == dst_w && src.height == dst_h) return src;
+    if (src.width <= 0 || src.height <= 0 || dst_w <= 0 || dst_h <= 0) {
+        throw std::invalid_argument("resize_rgb8_bicubic_u8: invalid dimensions");
+    }
+    const std::vector<float> resized =
+        resize_rgb8_bicubic(src.rgb.data(), src.width, src.height, dst_w, dst_h);
+    RgbFrame out;
+    out.width  = dst_w;
+    out.height = dst_h;
+    out.rgb.resize(resized.size());
+    for (std::size_t i = 0; i < resized.size(); ++i) {
+        out.rgb[i] = clamp_u8(resized[i]);
+    }
+    return out;
+}
+
+std::uint64_t compute_media_content_hash(const PreprocessedImage& m) noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    auto mix        = [&](std::uint64_t v) {
+        h ^= v;
+        h *= 0x100000001b3ULL;
+    };
+    mix(m.is_video ? 1ULL : 0ULL);
+    mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(m.grid_t)));
+    mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(m.grid_h)));
+    mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(m.grid_w)));
+    for (double ts : m.frame_timestamps) {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &ts, sizeof(bits));
+        mix(bits);
+    }
+    const std::size_t n = m.patches_bf16.size();
+    std::size_t i       = 0;
+    for (; i + 4 <= n; i += 4) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, m.patches_bf16.data() + i, sizeof(w));
+        mix(w);
+    }
+    for (; i < n; ++i) mix(m.patches_bf16[i]);
+    return splitmix64(h);
+}
+
+PreprocessedImage pack_rgb8_frames(std::span<const RgbFrame> frames,
+                                   const ImagePreprocessOptions& opt, bool is_video,
+                                   std::vector<double> frame_timestamps) {
+    if (frames.empty()) {
+        throw std::invalid_argument("pack_rgb8_frames: empty frame list");
+    }
+    const std::int32_t H = frames[0].height;
+    const std::int32_t W = frames[0].width;
+    const std::int32_t p = opt.patch_size;
+    const std::int32_t tp = opt.temporal_patch_size;
+    const std::int32_t m = opt.merge_size;
+    if (H <= 0 || W <= 0 || H % (p * m) != 0 || W % (p * m) != 0) {
+        throw std::invalid_argument(
+            "pack_rgb8_frames: frame dimensions must be positive multiples of patch_size * merge_size");
+    }
+    const std::size_t expected_bytes =
+        static_cast<std::size_t>(H) * static_cast<std::size_t>(W) * 3u;
+    for (const auto& f : frames) {
+        if (f.height != H || f.width != W || f.rgb.size() != expected_bytes) {
+            throw std::invalid_argument("pack_rgb8_frames: inconsistent frame dimensions");
+        }
+    }
+
+    const std::size_t raw_f = frames.size();
+    const std::size_t pad_f =
+        ((raw_f + static_cast<std::size_t>(tp) - 1u) / static_cast<std::size_t>(tp)) *
+        static_cast<std::size_t>(tp);
+    const std::int32_t grid_t   = static_cast<std::int32_t>(pad_f / static_cast<std::size_t>(tp));
+    const std::int32_t grid_h   = H / p;
+    const std::int32_t grid_w   = W / p;
+    const std::int32_t blocks_h = grid_h / m;
+    const std::int32_t blocks_w = grid_w / m;
+    const std::int32_t patch_dim = 3 * tp * p * p;  // 1536
+
+    PreprocessedImage out;
+    out.is_video         = is_video;
+    out.grid_t           = grid_t;
+    out.grid_h           = grid_h;
+    out.grid_w           = grid_w;
+    out.frame_timestamps = std::move(frame_timestamps);
+    out.patches_bf16.resize(static_cast<std::size_t>(grid_t) * static_cast<std::size_t>(grid_h) *
+                            static_cast<std::size_t>(grid_w) * static_cast<std::size_t>(patch_dim));
+
+    std::uint16_t lut[256];
+    constexpr float kScale = 2.0f / 255.0f;
+    for (int v = 0; v < 256; ++v) {
+        lut[v] = f32_to_bf16_rn(static_cast<float>(v) * kScale - 1.0f);
+    }
+
+    std::size_t patch_idx = 0;
+    for (std::int32_t tg = 0; tg < grid_t; ++tg) {
+        const std::uint8_t* f_ptrs[2];
+        for (std::int32_t dt = 0; dt < tp; ++dt) {
+            const std::size_t fi = std::min<std::size_t>(
+                static_cast<std::size_t>(tg * tp + dt), raw_f - 1u);
+            f_ptrs[dt] = frames[fi].rgb.data();
+        }
+        for (std::int32_t bh = 0; bh < blocks_h; ++bh) {
+            for (std::int32_t bw = 0; bw < blocks_w; ++bw) {
+                for (std::int32_t mh = 0; mh < m; ++mh) {
+                    const std::int32_t y0 = (bh * m + mh) * p;
+                    for (std::int32_t mw = 0; mw < m; ++mw) {
+                        const std::int32_t x0 = (bw * m + mw) * p;
+                        std::uint16_t* dst =
+                            out.patches_bf16.data() + patch_idx * static_cast<std::size_t>(patch_dim);
+                        ++patch_idx;
+                        for (std::int32_t c = 0; c < 3; ++c) {
+                            for (std::int32_t dt = 0; dt < tp; ++dt) {
+                                const std::uint8_t* fbase = f_ptrs[dt];
+                                std::uint16_t* d =
+                                    dst + static_cast<std::size_t>((c * tp + dt) * p * p);
+                                for (std::int32_t ph = 0; ph < p; ++ph) {
+                                    const std::uint8_t* row =
+                                        fbase +
+                                        (static_cast<std::size_t>(y0 + ph) *
+                                             static_cast<std::size_t>(W) +
+                                         static_cast<std::size_t>(x0)) *
+                                            3u +
+                                        static_cast<std::size_t>(c);
+                                    for (std::int32_t pw = 0; pw < p; ++pw) {
+                                        d[ph * p + pw] = lut[row[static_cast<std::size_t>(pw) * 3u]];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.content_hash = compute_media_content_hash(out);
+    return out;
+}
 
 std::vector<std::uint8_t> decode_base64(std::string_view input) {
     static constexpr std::int8_t kDec[256] = {
@@ -235,7 +424,7 @@ std::vector<std::uint8_t> load_image_bytes(std::string_view url_or_path, std::si
     }
     if (url_or_path.starts_with("http://") || url_or_path.starts_with("https://")) {
         throw std::invalid_argument(
-            "image: remote HTTP(S) image URLs are not fetched by qwengine; pass a base64 data URL "
+            "media: remote HTTP(S) URLs are not fetched by qwengine; pass a base64 data URL "
             "or local file path");
     }
     std::string path_str;

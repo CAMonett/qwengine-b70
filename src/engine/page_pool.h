@@ -31,9 +31,11 @@ namespace qwengine::engine {
 
 inline constexpr std::int32_t kPageTokens = kernels::kQsaKvPageTokens;  // 64
 
-// Rolling 64-bit hash of one complete 64-token page chained with parent_hash.
+// Rolling 64-bit hash of one complete 64-token page chained with parent_hash and optional
+// multimodal content + 3D M-RoPE salt (0 for pure-text standard-1D pages).
 [[nodiscard]] std::uint64_t hash_page_tokens(std::uint64_t parent_hash,
-                                             std::span<const std::int32_t> tokens) noexcept;
+                                             std::span<const std::int32_t> tokens,
+                                             std::uint64_t salt = 0) noexcept;
 
 class PagePool {
 public:
@@ -80,8 +82,10 @@ public:
     // Finds the longest cached prefix of `tokens` that has a valid live Checkpoint at page boundary
     // p = k * 64 < tokens.size() (strictly below tokens.size() so at least 1 token is prefilled).
     // When `mtp_mode` is true, also requires checkpoint.next_token == tokens[p].
-    [[nodiscard]] PrefixMatch match_prefix(std::span<const std::int32_t> tokens,
-                                           bool mtp_mode) const;
+    // Optional `page_salts` supplies per-page multimodal content + M-RoPE salts (default 0).
+    [[nodiscard]] PrefixMatch match_prefix(
+        std::span<const std::int32_t> tokens, bool mtp_mode,
+        std::span<const std::uint64_t> page_salts = {}) const;
 
     // Allocates one fresh private page (refcount = 1), evicting an LRU cached page if needed.
     // Returns -1 if no page is available.
@@ -94,12 +98,13 @@ public:
     void release_pages(std::span<const std::int32_t> pages);
 
     // Registers a newly completed 64-token private page (`phys_page`, refcount >= 1) under
-    // (parent_hash, page_tokens). If an identical verified page already exists in the prefix cache,
-    // pins the existing page, releases `phys_page`, and returns the existing page id (dedup!).
+    // (parent_hash, page_tokens, salt). If an identical verified page already exists in the prefix
+    // cache, pins the existing page, releases `phys_page`, and returns the existing page id (dedup!).
     // Otherwise caches `phys_page` and returns `phys_page`.
     std::int32_t register_complete_page(std::uint64_t parent_hash,
                                         std::span<const std::int32_t> page_tokens,
-                                        std::int32_t phys_page, std::uint64_t* out_hash);
+                                        std::int32_t phys_page, std::uint64_t* out_hash,
+                                        std::uint64_t salt = 0);
 
     // Stores or refreshes a pinned-RAM recurrent checkpoint at `position` (= prefix_pages.size()*64).
     // `copy_fn(host_ptr)` copies the device snapshot regions into `host_ptr`.
@@ -124,6 +129,7 @@ private:
         bool cached           = false;
         std::uint64_t hash    = 0;
         std::uint64_t parent  = 0;
+        std::uint64_t salt    = 0;
         std::array<std::int32_t, kPageTokens> tokens{};
         std::list<std::int32_t>::iterator lru_it;
         bool in_lru = false;

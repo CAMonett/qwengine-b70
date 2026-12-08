@@ -409,24 +409,57 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         if (!vision_weights_.loaded()) {
             throw std::runtime_error("ModelRuntime::prefill: vision encoder weights are not loaded");
         }
+        struct VisualBlock {
+            int32_t offset   = 0;
+            int32_t gt_slice = 1;
+            int32_t llm_h    = 0;
+            int32_t llm_w    = 0;
+        };
         std::int32_t total_patches = 0;
         std::int32_t total_merged  = 0;
         int32_t prev_end           = 0;
         std::vector<kernels::VisionGridThw> grids;
+        std::vector<VisualBlock> blocks;
         grids.reserve(images.size());
+        blocks.reserve(images.size());
         for (const auto& sp : images) {
             if (!sp.image) throw std::invalid_argument("ImageSpan: null image");
-            if (sp.token_offset < prev_end ||
-                sp.token_offset + sp.token_count > static_cast<int32_t>(tokens.size())) {
-                throw std::invalid_argument("ImageSpan: out of range or overlapping");
+            const auto& img    = *sp.image;
+            const int32_t llm_h = img.grid_h / kernels::vision_dims::kSpatialMerge;
+            const int32_t llm_w = img.grid_w / kernels::vision_dims::kSpatialMerge;
+            if (img.grid_t <= 0 || llm_h <= 0 || llm_w <= 0 ||
+                (img.grid_h % kernels::vision_dims::kSpatialMerge) != 0 ||
+                (img.grid_w % kernels::vision_dims::kSpatialMerge) != 0) {
+                throw std::invalid_argument("ImageSpan: invalid image/video grid");
             }
-            if (sp.token_count != sp.image->num_merged_tokens()) {
-                throw std::invalid_argument("ImageSpan: token_count mismatch with image grid");
+            if (sp.frame_token_offsets.empty()) {
+                if (sp.token_offset < prev_end ||
+                    sp.token_offset + sp.token_count > static_cast<int32_t>(tokens.size())) {
+                    throw std::invalid_argument("ImageSpan: out of range or overlapping");
+                }
+                if (sp.token_count != img.num_merged_tokens()) {
+                    throw std::invalid_argument("ImageSpan: token_count mismatch with image grid");
+                }
+                blocks.push_back(VisualBlock{sp.token_offset, img.grid_t, llm_h, llm_w});
+                prev_end = sp.token_offset + sp.token_count;
+            } else {
+                if (static_cast<int32_t>(sp.frame_token_offsets.size()) != img.grid_t) {
+                    throw std::invalid_argument(
+                        "ImageSpan: frame_token_offsets size mismatch with grid_t");
+                }
+                const int32_t per_frame = llm_h * llm_w;
+                for (const int32_t foff : sp.frame_token_offsets) {
+                    if (foff < prev_end || foff + per_frame > static_cast<int32_t>(tokens.size())) {
+                        throw std::invalid_argument(
+                            "ImageSpan: video frame offset out of range or overlapping");
+                    }
+                    blocks.push_back(VisualBlock{foff, 1, llm_h, llm_w});
+                    prev_end = foff + per_frame;
+                }
             }
-            prev_end = sp.token_offset + sp.token_count;
-            total_patches += sp.image->num_patches();
-            total_merged += sp.token_count;
-            grids.push_back({sp.image->grid_t, sp.image->grid_h, sp.image->grid_w});
+            total_patches += img.num_patches();
+            total_merged += img.num_merged_tokens();
+            grids.push_back({img.grid_t, img.grid_h, img.grid_w});
         }
 
         const auto vt0 = std::chrono::steady_clock::now();
@@ -458,7 +491,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         const double vis_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vt0)
                 .count();
-        spdlog::info("vision_encode: {} image(s), {} patches -> {} visual tokens in {:.1f} ms",
+        spdlog::info("vision_encode: {} media item(s), {} patches -> {} visual tokens in {:.1f} ms",
                      images.size(), total_patches, total_merged, vis_ms);
 
         if (tp_size_ == 2) {
@@ -480,19 +513,16 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         rope_next_after.resize(tokens.size());
         visual_token_idx.reserve(static_cast<std::size_t>(total_merged));
         int32_t cur_pos = position_[std::size_t(slot)] + mrope_delta_[std::size_t(slot)];
-        std::size_t img_i = 0;
+        std::size_t blk_i = 0;
         std::size_t t = 0;
         while (t < tokens.size()) {
-            if (img_i < images.size() && static_cast<int32_t>(t) == images[img_i].token_offset) {
-                const auto& img = *images[img_i].image;
-                const int32_t gt = img.grid_t;
-                const int32_t llm_h = img.grid_h / kernels::vision_dims::kSpatialMerge;
-                const int32_t llm_w = img.grid_w / kernels::vision_dims::kSpatialMerge;
-                const int32_t next_after = cur_pos + std::max({gt, llm_h, llm_w});
+            if (blk_i < blocks.size() && static_cast<int32_t>(t) == blocks[blk_i].offset) {
+                const VisualBlock& blk   = blocks[blk_i];
+                const int32_t next_after = cur_pos + std::max({blk.gt_slice, blk.llm_h, blk.llm_w});
                 std::size_t k = 0;
-                for (int32_t it = 0; it < gt; ++it) {
-                    for (int32_t ih = 0; ih < llm_h; ++ih) {
-                        for (int32_t iw = 0; iw < llm_w; ++iw) {
+                for (int32_t it = 0; it < blk.gt_slice; ++it) {
+                    for (int32_t ih = 0; ih < blk.llm_h; ++ih) {
+                        for (int32_t iw = 0; iw < blk.llm_w; ++iw) {
                             const std::size_t idx = t + k;
                             mrope_pos[idx * 3 + 0] = cur_pos + it;
                             mrope_pos[idx * 3 + 1] = cur_pos + ih;
@@ -505,7 +535,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
                 }
                 cur_pos = next_after;
                 t += k;
-                ++img_i;
+                ++blk_i;
             } else {
                 mrope_pos[t * 3 + 0] = cur_pos;
                 mrope_pos[t * 3 + 1] = cur_pos;

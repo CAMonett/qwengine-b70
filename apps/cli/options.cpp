@@ -35,6 +35,7 @@ std::string usage_text(const char* argv0) {
            "\nRequest:\n"
            "  --prompt TEXT             one user message\n"
            "  --image PATH|URL          attach an image to --prompt (repeatable; path, file://, or data:)\n"
+           "  --video PATH|URL          attach a video to --prompt (repeatable; path, file://, or data:)\n"
            "  --messages FILE           OpenAI-style messages JSON (array, or object with "
            "messages/tools)\n"
            "  --max-new N               output token limit (default 512)\n"
@@ -75,6 +76,8 @@ Options parse_options(int argc, char** argv) {
             options.prompt = value("--prompt");
         } else if (arg == "--image") {
             options.images.emplace_back(value("--image"));
+        } else if (arg == "--video") {
+            options.videos.emplace_back(value("--video"));
         } else if (arg == "--messages") {
             options.messages_path = value("--messages");
         } else if (arg == "--max-new") {
@@ -120,9 +123,9 @@ Options parse_options(int argc, char** argv) {
     if (has_prompt == has_messages) {
         throw std::invalid_argument("pass exactly one of --prompt or --messages");
     }
-    if (!options.images.empty() && has_messages) {
+    if ((!options.images.empty() || !options.videos.empty()) && has_messages) {
         throw std::invalid_argument(
-            "--image cannot be combined with --messages; embed image_url parts in the messages JSON");
+            "--image/--video cannot be combined with --messages; embed image_url/video_url parts in the messages JSON");
     }
     serve::validate_engine_options(options.engine);
     if (options.enable_thinking == false && options.reasoning_effort &&

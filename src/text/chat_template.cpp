@@ -146,12 +146,14 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             value["content"] = Json::array();
             for (std::size_t j = 0; j < message.parts.size(); ++j) {
                 const auto& part = message.parts[j];
-                if (part.kind == ChatContentPart::Kind::Image) {
+                if (part.kind == ChatContentPart::Kind::Image ||
+                    part.kind == ChatContentPart::Kind::Video) {
                     if (instruction(message.role)) {
                         throw std::invalid_argument(
                             "system and developer messages may contain only text");
                     }
-                    value["content"].push_back({{"type", "image"}});
+                    value["content"].push_back(
+                        {{"type", part.kind == ChatContentPart::Kind::Video ? "video" : "image"}});
                 } else {
                     value["content"].push_back({{"type", "text"}, {"text", part.text}});
                     tag(pointer + "/content/" + std::to_string(j) + "/text");

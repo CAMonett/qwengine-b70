@@ -54,8 +54,11 @@ struct RuntimeOptions {
 
 struct ImageSpan {
     int32_t token_offset = 0;  // offset inside the `tokens` span passed to prefill()
-    int32_t token_count  = 0;  // == (grid_t * grid_h * grid_w) / 4
+    int32_t token_count  = 0;  // == (grid_t * grid_h * grid_w) / 4 for contiguous images
     const io::PreprocessedImage* image = nullptr;
+    // Video only: per-temporal-pair <|video_pad|> start offsets inside `tokens` (size == grid_t).
+    // Empty for contiguous image/video spans where all visual tokens sit at token_offset.
+    std::vector<int32_t> frame_token_offsets;
 };
 
 struct PrefillHooks {

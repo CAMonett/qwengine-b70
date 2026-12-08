@@ -25,10 +25,14 @@ bool tokens_equal(const std::array<std::int32_t, kPageTokens>& a,
 } // namespace
 
 std::uint64_t hash_page_tokens(std::uint64_t parent_hash,
-                               std::span<const std::int32_t> tokens) noexcept {
+                               std::span<const std::int32_t> tokens,
+                               std::uint64_t salt) noexcept {
     std::uint64_t h = splitmix64(parent_hash ^ 0x517cc1b727220a95ULL);
     for (std::int32_t t : tokens) {
         h = splitmix64(h ^ static_cast<std::uint64_t>(static_cast<std::uint32_t>(t)));
+    }
+    if (salt != 0) {
+        h = splitmix64(h ^ salt);
     }
     return h == 0 ? 1ULL : h;
 }
@@ -43,8 +47,9 @@ PagePool::PagePool(std::int32_t num_pages, std::uint32_t checkpoint_slots)
     for (std::int32_t p = num_pages - 1; p >= 0; --p) free_.push_back(p);
 }
 
-PagePool::PrefixMatch PagePool::match_prefix(std::span<const std::int32_t> tokens,
-                                             bool mtp_mode) const {
+PagePool::PrefixMatch PagePool::match_prefix(
+    std::span<const std::int32_t> tokens, bool mtp_mode,
+    std::span<const std::uint64_t> page_salts) const {
     PrefixMatch best{};
     if (tokens.size() <= static_cast<std::size_t>(kPageTokens) || checkpoints_.empty()) {
         return best;
@@ -59,15 +64,18 @@ PagePool::PrefixMatch PagePool::match_prefix(std::span<const std::int32_t> token
     std::uint64_t parent = 0;
 
     for (std::int32_t pg = 0; pg < max_pages; ++pg) {
-        const auto slice      = tokens.subspan(static_cast<std::size_t>(pg) * kPageTokens, kPageTokens);
-        const std::uint64_t h = hash_page_tokens(parent, slice);
+        const auto slice = tokens.subspan(static_cast<std::size_t>(pg) * kPageTokens, kPageTokens);
+        const std::uint64_t salt =
+            static_cast<std::size_t>(pg) < page_salts.size() ? page_salts[std::size_t(pg)] : 0ULL;
+        const std::uint64_t h = hash_page_tokens(parent, slice, salt);
         const auto it         = prefix_map_.find(h);
         if (it == prefix_map_.end()) break;
 
         std::int32_t found = -1;
         for (std::int32_t cand : it->second) {
             const PageMeta& meta = pages_[static_cast<std::size_t>(cand)];
-            if (meta.cached && meta.parent == parent && tokens_equal(meta.tokens, slice)) {
+            if (meta.cached && meta.parent == parent && meta.salt == salt &&
+                tokens_equal(meta.tokens, slice)) {
                 found = cand;
                 break;
             }
@@ -104,6 +112,7 @@ std::int32_t PagePool::alloc_page() {
         m.cached    = false;
         m.hash      = 0;
         m.parent    = 0;
+        m.salt      = 0;
         m.in_lru    = false;
         return p;
     }
@@ -149,19 +158,20 @@ void PagePool::release_pages(std::span<const std::int32_t> pages) {
 
 std::int32_t PagePool::register_complete_page(std::uint64_t parent_hash,
                                               std::span<const std::int32_t> page_tokens,
-                                              std::int32_t phys_page, std::uint64_t* out_hash) {
+                                              std::int32_t phys_page, std::uint64_t* out_hash,
+                                              std::uint64_t salt) {
     if (page_tokens.size() != static_cast<std::size_t>(kPageTokens)) {
         throw std::invalid_argument("register_complete_page requires exactly 64 tokens");
     }
     if (phys_page < 0 || phys_page >= num_pages_) {
         throw std::out_of_range("register_complete_page: bad phys_page");
     }
-    const std::uint64_t h = hash_page_tokens(parent_hash, page_tokens);
+    const std::uint64_t h = hash_page_tokens(parent_hash, page_tokens, salt);
     if (out_hash) *out_hash = h;
 
     PageMeta& cur = pages_[static_cast<std::size_t>(phys_page)];
     // Already registered with this exact key?
-    if (cur.cached && cur.hash == h && cur.parent == parent_hash &&
+    if (cur.cached && cur.hash == h && cur.parent == parent_hash && cur.salt == salt &&
         tokens_equal(cur.tokens, page_tokens)) {
         return phys_page;
     }
@@ -171,7 +181,8 @@ std::int32_t PagePool::register_complete_page(std::uint64_t parent_hash,
     if (it != prefix_map_.end()) {
         for (std::int32_t existing : it->second) {
             const PageMeta& em = pages_[static_cast<std::size_t>(existing)];
-            if (em.cached && em.parent == parent_hash && tokens_equal(em.tokens, page_tokens)) {
+            if (em.cached && em.parent == parent_hash && em.salt == salt &&
+                tokens_equal(em.tokens, page_tokens)) {
                 const std::int32_t arr_pin[1] = {existing};
                 const std::int32_t arr_rel[1] = {phys_page};
                 pin_pages(arr_pin);
@@ -189,6 +200,7 @@ std::int32_t PagePool::register_complete_page(std::uint64_t parent_hash,
     cur.cached = true;
     cur.hash   = h;
     cur.parent = parent_hash;
+    cur.salt   = salt;
     std::memcpy(cur.tokens.data(), page_tokens.data(), kPageTokens * sizeof(std::int32_t));
     prefix_map_[h].push_back(phys_page);
     return phys_page;
@@ -268,6 +280,7 @@ void PagePool::evict_page_from_cache(std::int32_t phys) {
         m.cached = false;
         m.hash   = 0;
         m.parent = 0;
+        m.salt   = 0;
         invalidate_checkpoints_using(phys);
     }
 }

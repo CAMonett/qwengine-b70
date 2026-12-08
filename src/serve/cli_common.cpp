@@ -116,6 +116,27 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.use_cuda_graph = false;
     } else if (arg == "--no-vision") {
         options.vision = false;
+    } else if (arg == "--vision-min-pixels") {
+        options.vision_media.min_pixels = static_cast<std::int64_t>(
+            parse_u64(value("--vision-min-pixels"), "vision-min-pixels"));
+    } else if (arg == "--vision-max-pixels") {
+        options.vision_media.max_pixels = static_cast<std::int64_t>(
+            parse_u64(value("--vision-max-pixels"), "vision-max-pixels"));
+    } else if (arg == "--vision-video-min-pixels") {
+        options.vision_media.video_min_pixels = static_cast<std::int64_t>(
+            parse_u64(value("--vision-video-min-pixels"), "vision-video-min-pixels"));
+    } else if (arg == "--vision-video-max-pixels") {
+        options.vision_media.video_max_pixels = static_cast<std::int64_t>(
+            parse_u64(value("--vision-video-max-pixels"), "vision-video-max-pixels"));
+    } else if (arg == "--vision-video-fps") {
+        options.vision_media.video_fps = static_cast<double>(
+            parse_float_in(value("--vision-video-fps"), "vision-video-fps", 0.05F, 60.0F));
+    } else if (arg == "--vision-max-frames") {
+        options.vision_media.max_frames =
+            parse_nonnegative_int(value("--vision-max-frames"), "vision-max-frames");
+    } else if (arg == "--vision-max-media-bytes") {
+        options.vision_media.max_media_bytes = static_cast<std::size_t>(
+            parse_u64(value("--vision-max-media-bytes"), "vision-max-media-bytes"));
     } else if (arg == "--read-threads") {
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
     } else if (arg == "--snapshots") {
@@ -195,6 +216,21 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.dflash_hops < 1 || options.dflash_hops > 2) {
         throw std::invalid_argument("--dflash-hops must be 1 or 2");
     }
+    if (options.vision_media.min_pixels < 1024 ||
+        options.vision_media.max_pixels < options.vision_media.min_pixels) {
+        throw std::invalid_argument("--vision-max-pixels must be >= --vision-min-pixels (>= 1024)");
+    }
+    if (options.vision_media.video_min_pixels < 1024 ||
+        options.vision_media.video_max_pixels < options.vision_media.video_min_pixels) {
+        throw std::invalid_argument(
+            "--vision-video-max-pixels must be >= --vision-video-min-pixels (>= 1024)");
+    }
+    if (options.vision_media.max_frames < 1 || options.vision_media.max_frames > 1024) {
+        throw std::invalid_argument("--vision-max-frames must be in [1,1024]");
+    }
+    if (options.vision_media.max_media_bytes == 0) {
+        throw std::invalid_argument("--vision-max-media-bytes must be positive");
+    }
 }
 
 std::string engine_flags_usage() {
@@ -210,6 +246,13 @@ std::string engine_flags_usage() {
            "  --kv k8v8|k8v4|bf16       KV cache storage (default k8v8)\n"
            "  --dense fp8|bf16          dense weights (bf16 = validation mode; default fp8)\n"
            "  --no-vision               skip loading vision encoder weights (text-only mode)\n"
+           "  --vision-min-pixels N     min resized image pixels (default 65536)\n"
+           "  --vision-max-pixels N     max resized image pixels (default 1048576)\n"
+           "  --vision-video-min-pixels N  min resized pixels per video frame (default 65536)\n"
+           "  --vision-video-max-pixels N  max resized pixels per video frame (default 262144)\n"
+           "  --vision-video-fps F      target video sampling FPS (default 2.0)\n"
+           "  --vision-max-frames N     max sampled video frames (default 64)\n"
+           "  --vision-max-media-bytes N  max bytes per media attachment (default 67108864)\n"
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"

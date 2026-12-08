@@ -199,13 +199,19 @@ int main(int argc, char** argv) {
         if (!cli.messages_path.empty()) {
             input = qwengine::serve::prompt_from_messages_file(cli.messages_path,
                                                                cli.enable_thinking);
-        } else if (!cli.images.empty()) {
+        } else if (!cli.images.empty() || !cli.videos.empty()) {
             qwengine::ChatMessage msg;
             msg.role = qwengine::ChatRole::User;
             for (const std::string& img : cli.images) {
                 msg.parts.push_back(qwengine::ChatContentPart{
                     .kind      = qwengine::ChatContentPart::Kind::Image,
                     .image_url = img,
+                });
+            }
+            for (const std::string& vid : cli.videos) {
+                msg.parts.push_back(qwengine::ChatContentPart{
+                    .kind      = qwengine::ChatContentPart::Kind::Video,
+                    .video_url = vid,
                 });
             }
             msg.parts.push_back(qwengine::ChatContentPart{
