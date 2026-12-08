@@ -1,0 +1,29 @@
+[2026-12-07 23:43:36.323] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.31s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-07 23:43:38.877] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.55s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-07 23:43:38.941] [info] runtime ready in 5.5 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 0.17 GiB, workspace 1.10 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off, parallel 4
+2026-12-07 23:43:38.942 info [qwengine-serve] engine ready: Qwen4-35B-A3B (10.8 s), tp=2 parallel=4 ctx=8192, VRAM 9.74 GiB weights + 1.27 GiB state/ws
+2026-12-07 23:43:39.070 info [qwengine-serve] warmup 0.13 s
+2026-12-07 23:43:39.070 info [qwengine-serve] serving qwen4-35b-a3b on http://127.0.0.1:18765/v1
+2026-12-07 23:43:39.078 info [qwengine-serve] request 1 start chat stream=false messages=1 tools=0 prompt_tokens=35 max_tokens=48
+2026-12-07 23:43:39.078 info [qwengine-serve] request 2 start chat stream=false messages=1 tools=0 prompt_tokens=44 max_tokens=48
+2026-12-07 23:43:39.080 info [qwengine-serve] request 3 start chat stream=false messages=1 tools=0 prompt_tokens=40 max_tokens=48
+2026-12-07 23:43:39.080 info [qwengine-serve] request 4 start chat stream=false messages=1 tools=0 prompt_tokens=40 max_tokens=48
+2026-12-07 23:43:39.614 info [qwengine-serve] request 4 done prompt=40 reused=0 completion=30 reasoning=0 tool_calls=0 ttft=0.183s prefill=0.094s decode=82.5 tok/s spec=0/0 total=0.534s
+2026-12-07 23:43:39.623 info [qwengine-serve] request 2 done prompt=44 reused=0 completion=33 reasoning=0 tool_calls=0 ttft=0.084s prefill=0.083s decode=69.2 tok/s spec=0/0 total=0.545s
+2026-12-07 23:43:39.746 info [qwengine-serve] request 3 done prompt=40 reused=0 completion=48 reasoning=0 tool_calls=0 ttft=0.129s prefill=0.040s decode=87.3 tok/s spec=0/0 total=0.667s
+2026-12-07 23:43:39.759 info [qwengine-serve] request 1 done prompt=35 reused=0 completion=48 reasoning=0 tool_calls=0 ttft=0.242s prefill=0.241s decode=106.8 tok/s spec=0/0 total=0.681s
+2026-12-07 23:43:39.763 info [qwengine-serve] request 5 start chat stream=false messages=1 tools=0 prompt_tokens=295 max_tokens=48
+2026-12-07 23:43:40.251 info [qwengine-serve] request 5 done prompt=295 reused=0 completion=35 reasoning=0 tool_calls=0 ttft=0.271s prefill=0.269s decode=155.8 tok/s spec=0/0 total=0.488s
+2026-12-07 23:43:40.255 info [qwengine-serve] request 6 start chat stream=false messages=1 tools=0 prompt_tokens=295 max_tokens=48
+2026-12-07 23:43:40.256 info [qwengine-serve] request 7 start chat stream=false messages=1 tools=0 prompt_tokens=303 max_tokens=48
+2026-12-07 23:43:40.257 info [qwengine-serve] request 8 start chat stream=false messages=1 tools=0 prompt_tokens=302 max_tokens=48
+2026-12-07 23:43:40.257 info [qwengine-serve] request 9 start chat stream=false messages=1 tools=0 prompt_tokens=297 max_tokens=48
+[2026-12-07 23:43:40.257] [info] slot 0 reused 256 tokens from prefix cache
+[2026-12-07 23:43:40.259] [info] slot 1 reused 256 tokens from prefix cache
+[2026-12-07 23:43:40.261] [info] slot 2 reused 256 tokens from prefix cache
+[2026-12-07 23:43:40.263] [info] slot 3 reused 256 tokens from prefix cache
+2026-12-07 23:43:40.626 info [qwengine-serve] request 9 done prompt=297 reused=256 completion=19 reasoning=0 tool_calls=0 ttft=0.151s prefill=0.143s decode=82.2 tok/s spec=0/0 total=0.369s
+2026-12-07 23:43:40.699 info [qwengine-serve] request 8 done prompt=302 reused=256 completion=28 reasoning=0 tool_calls=0 ttft=0.102s prefill=0.096s decode=79.0 tok/s spec=0/0 total=0.442s
+2026-12-07 23:43:40.768 info [qwengine-serve] request 6 done prompt=295 reused=256 completion=35 reasoning=0 tool_calls=0 ttft=0.201s prefill=0.198s decode=108.8 tok/s spec=0/0 total=0.513s
+2026-12-07 23:43:40.833 info [qwengine-serve] request 7 done prompt=303 reused=256 completion=48 reasoning=0 tool_calls=0 ttft=0.052s prefill=0.048s decode=89.5 tok/s spec=0/0 total=0.576s
+2026-12-07 23:43:40.835 info [qwengine-serve] server stopped

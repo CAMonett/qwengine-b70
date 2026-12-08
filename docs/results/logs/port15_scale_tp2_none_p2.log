@@ -1,0 +1,15 @@
+[2026-12-07 23:48:41.365] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.33s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-07 23:48:43.909] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.54s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-07 23:48:43.969] [info] runtime ready in 5.5 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 0.11 GiB, workspace 1.10 GiB, PLE mmap 19.07 GiB, ctx 8192, chunk 4096, kv k8v8, dense fp8, mtp off, parallel 2
+2026-12-07 23:48:43.970 info [qwengine-serve] engine ready: Qwen4-35B-A3B (11.0 s), tp=2 parallel=2 ctx=8192, VRAM 9.74 GiB weights + 1.21 GiB state/ws
+2026-12-07 23:48:44.099 info [qwengine-serve] warmup 0.13 s
+2026-12-07 23:48:44.099 info [qwengine-serve] serving qwen4-35b-a3b on http://127.0.0.1:18765/v1
+2026-12-07 23:48:44.105 info [qwengine-serve] request 1 start chat stream=false messages=1 tools=0 prompt_tokens=35 max_tokens=128
+2026-12-07 23:48:44.105 info [qwengine-serve] request 2 start chat stream=false messages=1 tools=0 prompt_tokens=49 max_tokens=128
+2026-12-07 23:48:45.279 info [qwengine-serve] request 2 done prompt=49 reused=0 completion=128 reasoning=0 tool_calls=0 ttft=0.085s prefill=0.083s decode=116.6 tok/s spec=0/0 total=1.173s
+2026-12-07 23:48:45.285 info [qwengine-serve] request 1 done prompt=35 reused=0 completion=128 reasoning=0 tool_calls=0 ttft=0.173s prefill=0.171s decode=126.0 tok/s spec=0/0 total=1.180s
+2026-12-07 23:48:45.290 info [qwengine-serve] request 3 start chat stream=false messages=1 tools=0 prompt_tokens=35 max_tokens=128
+2026-12-07 23:48:45.291 info [qwengine-serve] request 4 start chat stream=false messages=1 tools=0 prompt_tokens=49 max_tokens=128
+2026-12-07 23:48:46.335 info [qwengine-serve] request 3 done prompt=35 reused=0 completion=128 reasoning=0 tool_calls=0 ttft=0.041s prefill=0.039s decode=126.2 tok/s spec=0/0 total=1.046s
+2026-12-07 23:48:46.342 info [qwengine-serve] request 4 done prompt=49 reused=0 completion=128 reasoning=0 tool_calls=0 ttft=0.090s prefill=0.044s decode=132.0 tok/s spec=0/0 total=1.051s
+2026-12-07 23:48:46.345 info [qwengine-serve] server stopped

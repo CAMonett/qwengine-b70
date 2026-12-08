@@ -329,7 +329,8 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                              const std::int32_t* pos0_dev, const std::int32_t* valid_count_dev,
                              std::int32_t T, std::int32_t pos0_host, std::int32_t ring_cap,
                              float eps, __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, const std::int32_t* single_slot,
+                             std::size_t slot_stride_elems) {
     if (T <= 0) return;
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_context_kv_write: ring_cap must be power of 2");
@@ -348,6 +349,11 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                 const int head = static_cast<int>(item.get_group(1));
                 const int tid = static_cast<int>(item.get_local_id(1));  // 0..63
 
+                const std::int64_t slot_off =
+                    single_slot
+                        ? static_cast<std::int64_t>(*single_slot) *
+                              static_cast<std::int64_t>(slot_stride_elems)
+                        : 0;
                 const std::int32_t pos = (pos0_dev ? *pos0_dev : pos0_host) + t;
                 const std::int32_t slot = pos & ring_mask;
                 const __nv_bfloat16* row =
@@ -356,7 +362,8 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                 if (head >= kDflashKvHeads) {
                     const int vh = head - kDflashKvHeads;
                     const __nv_bfloat16* src = row + kDflashKvDim + vh * kDflashHeadDim;
-                    __nv_bfloat16* dst = v_ring + static_cast<std::int64_t>(slot) * kDflashKvDim +
+                    __nv_bfloat16* dst = v_ring + slot_off +
+                                         static_cast<std::int64_t>(slot) * kDflashKvDim +
                                          vh * kDflashHeadDim;
                     dst[tid] = src[tid];
                     dst[tid + 64] = src[tid + 64];
@@ -374,7 +381,70 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
                 float s, c;
                 df_rope_sincos(pos, tid, s, c);
 
-                __nv_bfloat16* dst = k_ring + static_cast<std::int64_t>(slot) * kDflashKvDim +
+                __nv_bfloat16* dst = k_ring + slot_off +
+                                     static_cast<std::int64_t>(slot) * kDflashKvDim +
+                                     head * kDflashHeadDim;
+                dst[tid] = __float2bfloat16_rn(n0 * c - n1 * s);
+                dst[tid + 64] = __float2bfloat16_rn(n1 * c + n0 * s);
+            });
+    });
+}
+
+void dflash_context_kv_write_batched(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
+                                     const std::int32_t* positions, const std::int32_t* slot_ids,
+                                     std::int32_t B, std::int32_t ring_cap,
+                                     std::size_t slot_stride_elems, float eps,
+                                     __nv_bfloat16* k_ring_base, __nv_bfloat16* v_ring_base,
+                                     cudaStream_t stream) {
+    if (B <= 0) return;
+    if ((ring_cap & (ring_cap - 1)) != 0) {
+        throw std::invalid_argument("dflash_context_kv_write_batched: ring_cap must be power of 2");
+    }
+    auto& q = sycl_rt::queue(stream);
+    const std::int32_t ring_mask = ring_cap - 1;
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(4, cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<std::size_t>(B),
+                                             static_cast<std::size_t>(2 * kDflashKvHeads) * 64),
+                              sycl::range<2>(1, 64)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int b = static_cast<int>(item.get_group(0));
+                const int head = static_cast<int>(item.get_group(1));
+                const int tid = static_cast<int>(item.get_local_id(1));  // 0..63
+
+                const std::int64_t slot_off =
+                    static_cast<std::int64_t>(slot_ids[b]) *
+                    static_cast<std::int64_t>(slot_stride_elems);
+                const std::int32_t pos = positions[b];
+                const std::int32_t ring_pos = pos & ring_mask;
+                const __nv_bfloat16* row =
+                    kv_raw + static_cast<std::int64_t>(b) * (2 * kDflashKvDim);
+
+                if (head >= kDflashKvHeads) {
+                    const int vh = head - kDflashKvHeads;
+                    const __nv_bfloat16* src = row + kDflashKvDim + vh * kDflashHeadDim;
+                    __nv_bfloat16* dst = v_ring_base + slot_off +
+                                         static_cast<std::int64_t>(ring_pos) * kDflashKvDim +
+                                         vh * kDflashHeadDim;
+                    dst[tid] = src[tid];
+                    dst[tid + 64] = src[tid + 64];
+                    return;
+                }
+
+                const __nv_bfloat16* src = row + head * kDflashHeadDim;
+                const float x0 = static_cast<float>(src[tid]);
+                const float x1 = static_cast<float>(src[tid + 64]);
+                const float total_ss = block_sum_64_sg16(item, x0 * x0 + x1 * x1, smem);
+                const float rstd = sycl::rsqrt(total_ss * (1.0f / float(kDflashHeadDim)) + eps);
+
+                const float n0 = x0 * rstd * static_cast<float>(k_norm_w[tid]);
+                const float n1 = x1 * rstd * static_cast<float>(k_norm_w[tid + 64]);
+                float s, c;
+                df_rope_sincos(pos, tid, s, c);
+
+                __nv_bfloat16* dst = k_ring_base + slot_off +
+                                     static_cast<std::int64_t>(ring_pos) * kDflashKvDim +
                                      head * kDflashHeadDim;
                 dst[tid] = __float2bfloat16_rn(n0 * c - n1 * s);
                 dst[tid + 64] = __float2bfloat16_rn(n1 * c + n0 * s);
@@ -604,7 +674,8 @@ void dflash_swa_attention(const __nv_bfloat16* q_in, const __nv_bfloat16* k_bloc
                           const __nv_bfloat16* v_ring, const std::int32_t* frontier_dev,
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, const std::int32_t* single_slot,
+                          std::size_t slot_stride_elems) {
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_swa_attention: ring_cap must be power of 2");
     }
@@ -634,6 +705,14 @@ void dflash_swa_attention(const __nv_bfloat16* q_in, const __nv_bfloat16* k_bloc
                 const int tid = static_cast<int>(item.get_local_linear_id());
                 const int qh0 = kv_h * 8 + q_pair * 2;
                 const int qh1 = qh0 + 1;
+
+                const std::int64_t slot_off =
+                    single_slot
+                        ? static_cast<std::int64_t>(*single_slot) *
+                              static_cast<std::int64_t>(slot_stride_elems)
+                        : 0;
+                const __nv_bfloat16* k_ring_s = k_ring + slot_off;
+                const __nv_bfloat16* v_ring_s = v_ring + slot_off;
 
                 const std::int32_t frontier = *frontier_dev;
                 const std::int32_t lo_all = std::max(0, frontier - (sliding_window - 1));
@@ -702,9 +781,9 @@ void dflash_swa_attention(const __nv_bfloat16* q_in, const __nv_bfloat16* k_bloc
                         const __nv_bfloat16* vp;
                         if (p < frontier) {
                             const std::int32_t slot = p & ring_mask;
-                            kp = k_ring + static_cast<std::int64_t>(slot) * kDflashKvDim +
+                            kp = k_ring_s + static_cast<std::int64_t>(slot) * kDflashKvDim +
                                  kv_h * kDflashHeadDim + dim;
-                            vp = v_ring + static_cast<std::int64_t>(slot) * kDflashKvDim +
+                            vp = v_ring_s + static_cast<std::int64_t>(slot) * kDflashKvDim +
                                  kv_h * kDflashHeadDim + dim;
                         } else {
                             const std::int32_t b = p - frontier;

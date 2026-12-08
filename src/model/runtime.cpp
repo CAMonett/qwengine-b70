@@ -37,6 +37,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.tp_size != 1 && options_.tp_size != 2) {
         throw std::invalid_argument("tp_size must be 1 or 2");
     }
+    if (options_.max_parallel < 1 || options_.max_parallel > dims::kMaxStepTokens) {
+        throw std::invalid_argument("max_parallel must be in [1, 8]");
+    }
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {
         throw std::invalid_argument("prefill_chunk must be a positive multiple of " +
@@ -146,8 +149,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                 for (int32_t id : vocab) {
                     if (id >= 0 && id < dims::kVocab) dflash_in_draft_vocab_[std::size_t(id)] = 1;
                 }
-                dflash_supp_stamp_.assign(dims::kVocab, 0);
-                dflash_supp_epoch_ = 1;
+                dflash_supp_.resize(std::size_t(options_.max_parallel));
+                for (auto& slot_supp : dflash_supp_) {
+                    slot_supp.stamp.assign(dims::kVocab, 0);
+                    slot_supp.epoch = 1;
+                }
                 dflash_supp_stage_ = std::make_unique<PinnedHostBuffer>(
                     sizeof(int32_t) * (kernels::kDflashMaxSupplement + 4));
             }
@@ -163,11 +169,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
             StateOptions sopt;
-            sopt.max_context = options_.max_context;
-            sopt.kv_format   = options_.kv;
-            sopt.has_mtp     = options_.mtp;
-            sopt.has_dflash  = (r == 0 && has_dflash);
-            sopt.tp          = tp_size_;
+            sopt.max_context  = options_.max_context;
+            sopt.kv_format    = options_.kv;
+            sopt.has_mtp      = options_.mtp;
+            sopt.has_dflash   = (r == 0 && has_dflash);
+            sopt.tp           = tp_size_;
+            sopt.max_parallel = options_.max_parallel;
             state_[std::size_t(r)] = std::make_unique<ModelState>(sopt);
 
             WorkspaceOptions wsopt;
@@ -254,6 +261,23 @@ ModelRuntime::~ModelRuntime() {
     cudaSetDevice(devices_[0]);
 }
 
+void ModelRuntime::check_slot(int32_t slot) const {
+    if (slot < 0 || slot >= options_.max_parallel) {
+        throw std::out_of_range("slot out of range");
+    }
+}
+
+void ModelRuntime::set_slot_page_table(int32_t slot, std::span<const int32_t> pages) {
+    check_slot(slot);
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        state_[std::size_t(r)]->set_page_table(slot, pages.data(), int32_t(pages.size()),
+                                               stream_[std::size_t(r)]);
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+    paged_mode_ = true;
+}
+
 void ModelRuntime::reset_sequence() {
     for (int r = 0; r < tp_size_; ++r) {
         CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
@@ -263,59 +287,89 @@ void ModelRuntime::reset_sequence() {
     CUDA_CHECK(cudaSetDevice(devices_[0]));
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_     = io::NgramHistory::start(eos);
-    position_    = 0;
-    mrope_delta_ = 0;
-    last_rows_   = 0;
-    reset_dflash_supplement();
-}
-
-void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens) {
-    if (dflash_in_draft_vocab_.empty()) return;
-    if (++dflash_supp_epoch_ == 0) {
-        std::fill(dflash_supp_stamp_.begin(), dflash_supp_stamp_.end(), 0u);
-        dflash_supp_epoch_ = 1;
+    for (int32_t s = 0; s < options_.max_parallel; ++s) {
+        history_[std::size_t(s)]     = io::NgramHistory::start(eos);
+        position_[std::size_t(s)]    = 0;
+        mrope_delta_[std::size_t(s)] = 0;
+        last_rows_[std::size_t(s)]   = 0;
+        reset_dflash_supplement({}, s);
     }
-    dflash_supp_count_     = 0;
-    dflash_supp_write_pos_ = 0;
-    dflash_supp_dirty_     = true;
-    if (!seed_tokens.empty()) note_dflash_tokens(seed_tokens);
+    dflash_supp_synced_slot_ = -1;
+    paged_mode_              = options_.max_parallel > 1;
 }
 
-void ModelRuntime::note_dflash_tokens(std::span<const int32_t> tokens) {
+void ModelRuntime::reset_slot(int32_t slot) {
+    check_slot(slot);
+    for (int r = 0; r < tp_size_; ++r) {
+        CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
+        CUDA_CHECK(cudaStreamSynchronize(stream_[std::size_t(r)]));
+        state_[std::size_t(r)]->reset_slot(slot, stream_[std::size_t(r)]);
+        CUDA_CHECK(cudaStreamSynchronize(stream_[std::size_t(r)]));
+    }
+    CUDA_CHECK(cudaSetDevice(devices_[0]));
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    history_[std::size_t(slot)]     = io::NgramHistory::start(eos);
+    position_[std::size_t(slot)]    = 0;
+    mrope_delta_[std::size_t(slot)] = 0;
+    last_rows_[std::size_t(slot)]   = 0;
+    reset_dflash_supplement({}, slot);
+}
+
+void ModelRuntime::reset_dflash_supplement(std::span<const int32_t> seed_tokens, int32_t slot) {
     if (dflash_in_draft_vocab_.empty()) return;
-    const uint32_t ep = dflash_supp_epoch_;
+    check_slot(slot);
+    DFlashSlotSupp& st = dflash_supp_[std::size_t(slot)];
+    if (++st.epoch == 0) {
+        std::fill(st.stamp.begin(), st.stamp.end(), 0u);
+        st.epoch = 1;
+    }
+    st.count     = 0;
+    st.write_pos = 0;
+    st.dirty     = true;
+    if (dflash_supp_synced_slot_ == slot) dflash_supp_synced_slot_ = -1;
+    if (!seed_tokens.empty()) note_dflash_tokens(seed_tokens, slot);
+}
+
+void ModelRuntime::note_dflash_tokens(std::span<const int32_t> tokens, int32_t slot) {
+    if (dflash_in_draft_vocab_.empty()) return;
+    check_slot(slot);
+    DFlashSlotSupp& st = dflash_supp_[std::size_t(slot)];
+    const uint32_t ep  = st.epoch;
     for (const int32_t tok : tokens) {
         if (tok < 0 || tok >= dims::kVocab) continue;
         if (dflash_in_draft_vocab_[std::size_t(tok)]) continue;
-        if (dflash_supp_stamp_[std::size_t(tok)] == ep) continue;
-        if (dflash_supp_count_ < kernels::kDflashMaxSupplement) {
-            dflash_supp_ids_[std::size_t(dflash_supp_count_++)] = tok;
+        if (st.stamp[std::size_t(tok)] == ep) continue;
+        if (st.count < kernels::kDflashMaxSupplement) {
+            st.ids[std::size_t(st.count++)] = tok;
         } else {
-            const int32_t old_tok = dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)];
-            dflash_supp_stamp_[std::size_t(old_tok)]              = 0u;
-            dflash_supp_ids_[std::size_t(dflash_supp_write_pos_)] = tok;
-            dflash_supp_write_pos_ = (dflash_supp_write_pos_ + 1) % kernels::kDflashMaxSupplement;
+            const int32_t old_tok             = st.ids[std::size_t(st.write_pos)];
+            st.stamp[std::size_t(old_tok)]    = 0u;
+            st.ids[std::size_t(st.write_pos)] = tok;
+            st.write_pos = (st.write_pos + 1) % kernels::kDflashMaxSupplement;
         }
-        dflash_supp_stamp_[std::size_t(tok)] = ep;
-        dflash_supp_dirty_                   = true;
+        st.stamp[std::size_t(tok)] = ep;
+        st.dirty                   = true;
     }
 }
 
-void ModelRuntime::sync_dflash_supplement(cudaStream_t s) {
-    if (!dflash_supp_dirty_ || dflash_in_draft_vocab_.empty() || !dflash_supp_stage_) return;
+void ModelRuntime::sync_dflash_supplement(cudaStream_t s, int32_t slot) {
+    if (dflash_in_draft_vocab_.empty() || !dflash_supp_stage_) return;
+    check_slot(slot);
+    DFlashSlotSupp& st = dflash_supp_[std::size_t(slot)];
+    if (!st.dirty && dflash_supp_synced_slot_ == slot) return;
     auto* stage = static_cast<int32_t*>(dflash_supp_stage_->data());
-    stage[0]    = dflash_supp_count_;
-    if (dflash_supp_count_ > 0) {
-        std::memcpy(stage + 4, dflash_supp_ids_.data(),
-                    sizeof(int32_t) * std::size_t(dflash_supp_count_));
+    stage[0]    = st.count;
+    if (st.count > 0) {
+        std::memcpy(stage + 4, st.ids.data(), sizeof(int32_t) * std::size_t(st.count));
         CUDA_CHECK(cudaMemcpyAsync(ws(0).dflash_supp_ids, stage + 4,
-                                   sizeof(int32_t) * std::size_t(dflash_supp_count_),
+                                   sizeof(int32_t) * std::size_t(st.count),
                                    cudaMemcpyHostToDevice, s));
     }
     CUDA_CHECK(cudaMemcpyAsync(ws(0).dflash_supp_count, stage, sizeof(int32_t),
                                cudaMemcpyHostToDevice, s));
-    dflash_supp_dirty_ = false;
+    st.dirty                 = false;
+    dflash_supp_synced_slot_ = slot;
 }
 
 uint32_t ModelRuntime::next_seq() {
@@ -324,19 +378,22 @@ uint32_t ModelRuntime::next_seq() {
     return seq_;
 }
 
-void ModelRuntime::commit(std::span<const int32_t> tokens) {
+void ModelRuntime::commit(std::span<const int32_t> tokens, int32_t slot) {
+    check_slot(slot);
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_ = history_.advanced(tokens.data(), int(tokens.size()), eos);
-    position_ += int32_t(tokens.size());
-    note_dflash_tokens(tokens);
+    history_[std::size_t(slot)] =
+        history_[std::size_t(slot)].advanced(tokens.data(), int(tokens.size()), eos);
+    position_[std::size_t(slot)] += int32_t(tokens.size());
+    note_dflash_tokens(tokens, slot);
 }
 
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
-                           std::optional<int32_t> next_token,
+                           std::optional<int32_t> next_token, int32_t slot,
                            std::span<const ImageSpan> images) {
+    check_slot(slot);
     if (tokens.empty()) return;
-    if (position_ + int64_t(tokens.size()) > options_.max_context) {
+    if (position_[std::size_t(slot)] + int64_t(tokens.size()) > options_.max_context) {
         throw std::length_error("prompt exceeds the context capacity");
     }
 
@@ -419,7 +476,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         mrope_pos.resize(tokens.size() * 3);
         rope_next_after.resize(tokens.size());
         visual_token_idx.reserve(static_cast<std::size_t>(total_merged));
-        int32_t cur_pos = position_ + mrope_delta_;
+        int32_t cur_pos = position_[std::size_t(slot)] + mrope_delta_[std::size_t(slot)];
         std::size_t img_i = 0;
         std::size_t t = 0;
         while (t < tokens.size()) {
@@ -457,7 +514,7 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         }
     }
 
-    note_dflash_tokens(tokens);
+    note_dflash_tokens(tokens, slot);
     std::size_t done = 0;
     std::size_t vis_cursor = 0;
     std::vector<int32_t> chunk_vis_indices;
@@ -465,7 +522,9 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
         // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
-        if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
+        if (hooks && hooks->after_chunk) {
+            T = std::min(T, 4096 - position_[std::size_t(slot)] % 4096);
+        }
         const bool last     = done + std::size_t(T) == tokens.size();
         const bool has_next = !last || next_token.has_value();
         const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
@@ -492,18 +551,36 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
                         vis_start * dims::kHidden;
                 }
             }
-            cv.end_mrope_delta    = rope_next_after[done + std::size_t(T) - 1] - (position_ + T);
+            cv.end_mrope_delta =
+                rope_next_after[done + std::size_t(T) - 1] - (position_[std::size_t(slot)] + T);
             cv.update_mrope_delta = true;
             cv_ptr                = &cv;
         }
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, cv_ptr);
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, slot, cv_ptr);
         done += std::size_t(T);
     }
 }
 
+void ModelRuntime::prefill_one_chunk(std::span<const int32_t> tokens,
+                                     std::optional<int32_t> next_token, const PrefillHooks* hooks,
+                                     int32_t slot) {
+    check_slot(slot);
+    if (tokens.empty()) return;
+    if (int32_t(tokens.size()) > options_.prefill_chunk) {
+        throw std::invalid_argument("prefill_one_chunk: chunk exceeds prefill_chunk");
+    }
+    if (position_[std::size_t(slot)] + int64_t(tokens.size()) > options_.max_context) {
+        throw std::length_error("prompt exceeds the context capacity");
+    }
+    note_dflash_tokens(tokens, slot);
+    prefill_chunk(tokens.data(), int32_t(tokens.size()), next_token.has_value(),
+                  next_token.value_or(0), hooks, slot, nullptr);
+}
+
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks, const ChunkVisual* visual) {
-    const int32_t p0 = position_;
+                                 const PrefillHooks* hooks, int32_t slot,
+                                 const ChunkVisual* visual) {
+    const int32_t p0 = position_[std::size_t(slot)];
     auto sync_all    = [&] {
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
@@ -531,7 +608,7 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     }
 
     // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
-    ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+    ple_store_->gather_tokens(tokens, T, history_[std::size_t(slot)], ple_staging_host());
 
     std::array<StepIo, 2> io{};
     for (int r = 0; r < tp_size_; ++r) {
@@ -546,6 +623,11 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         io[std::size_t(r)].positions     = w.positions;
         io[std::size_t(r)].pass          = Pass::Prefill;
         io[std::size_t(r)].last_position = p0 + T - 1;
+        io[std::size_t(r)].slot          = slot;
+        if (paged_mode_) {
+            io[std::size_t(r)].page_table.tables = state_[std::size_t(r)]->page_table_row(slot);
+            io[std::size_t(r)].page_table.stride = state_[std::size_t(r)]->num_pages();
+        }
         if (visual != nullptr && visual->mrope_positions != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(w.mrope_positions, mrope_stage,
                                        sizeof(int32_t) * std::size_t(T) * 3,
@@ -634,44 +716,45 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     }
     if (dflash_weights_.loaded()) {
         CUDA_CHECK(cudaSetDevice(devices_[0]));
-        forward_[0]->dflash_context_materialize(T, nullptr, nullptr, p0, stream_[0]);
+        forward_[0]->dflash_context_materialize(T, nullptr, nullptr, p0, stream_[0], slot, nullptr);
     }
     if (visual != nullptr && visual->update_mrope_delta) {
-        mrope_delta_ = visual->end_mrope_delta;
+        mrope_delta_[std::size_t(slot)] = visual->end_mrope_delta;
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
-            CUDA_CHECK(cudaMemcpyAsync(state_[std::size_t(r)]->mrope_delta(), &mrope_delta_,
-                                       sizeof(int32_t), cudaMemcpyHostToDevice,
-                                       stream_[std::size_t(r)]));
+            CUDA_CHECK(cudaMemcpyAsync(state_[std::size_t(r)]->mrope_delta(slot),
+                                       &mrope_delta_[std::size_t(slot)], sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_[std::size_t(r)]));
         }
     }
     sync_all();
 
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_   = history_.advanced(tokens, T, eos);
-    position_ += T;
-    last_rows_ = T;
-    if (hooks && hooks->after_chunk) hooks->after_chunk(position_);
+    history_[std::size_t(slot)] = history_[std::size_t(slot)].advanced(tokens, T, eos);
+    position_[std::size_t(slot)] += T;
+    last_rows_[std::size_t(slot)] = T;
+    if (hooks && hooks->after_chunk) hooks->after_chunk(position_[std::size_t(slot)]);
 }
 
 std::size_t ModelRuntime::snapshot_bytes() const {
     std::size_t total = 0;
     for (int r = 0; r < tp_size_; ++r) {
-        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions()) {
+        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions(0)) {
             total += (reg.bytes + 255) / 256 * 256;
         }
     }
     return total;
 }
 
-void ModelRuntime::snapshot_to(void* host) const {
+void ModelRuntime::snapshot_to(void* host, int32_t slot) const {
+    check_slot(slot);
     auto* dst = static_cast<unsigned char*>(host);
     for (int r = 0; r < tp_size_; ++r) {
         CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
         cudaStream_t s = stream_[std::size_t(r)];
         CUDA_CHECK(cudaStreamSynchronize(s));
-        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions()) {
+        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions(slot)) {
             CUDA_CHECK(cudaMemcpyAsync(dst, reg.data, reg.bytes, cudaMemcpyDeviceToHost, s));
             dst += (reg.bytes + 255) / 256 * 256;
         }
@@ -681,7 +764,8 @@ void ModelRuntime::snapshot_to(void* host) const {
 }
 
 void ModelRuntime::restore_from(const void* host, int32_t position,
-                                const io::NgramHistory& history) {
+                                const io::NgramHistory& history, int32_t slot) {
+    check_slot(slot);
     if (position < 0 || position > options_.max_context) {
         throw std::out_of_range("snapshot position");
     }
@@ -690,22 +774,22 @@ void ModelRuntime::restore_from(const void* host, int32_t position,
         CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
         cudaStream_t s = stream_[std::size_t(r)];
         CUDA_CHECK(cudaStreamSynchronize(s));
-        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions()) {
+        for (const auto& reg : state_[std::size_t(r)]->snapshot_regions(slot)) {
             CUDA_CHECK(cudaMemcpyAsync(reg.data, src, reg.bytes, cudaMemcpyHostToDevice, s));
-            if (r == 0 && reg.data == state_[0]->mrope_delta()) {
-                std::memcpy(&mrope_delta_, src, sizeof(int32_t));
+            if (r == 0 && reg.data == state_[0]->mrope_delta(slot)) {
+                std::memcpy(&mrope_delta_[std::size_t(slot)], src, sizeof(int32_t));
             }
             src += (reg.bytes + 255) / 256 * 256;
         }
-        const kernels::GdnStepControl control{0, 0, 0, 0};
+        const kernels::GdnStepControl control{slot, slot, 0, 0};
         CUDA_CHECK(cudaMemcpyAsync(state_[std::size_t(r)]->gdn_control(), &control, sizeof(control),
                                    cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
     CUDA_CHECK(cudaSetDevice(devices_[0]));
-    position_  = position;
-    history_   = history;
-    last_rows_ = 0;
+    position_[std::size_t(slot)]  = position;
+    history_[std::size_t(slot)]   = history;
+    last_rows_[std::size_t(slot)] = 0;
 }
 
 std::string ModelRuntime::summary() const {
@@ -726,6 +810,9 @@ std::string ModelRuntime::summary() const {
                                                       : "bf16")
       << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")
       << ", mtp " << (options_.mtp ? "on" : "off");
+    if (options_.max_parallel > 1) {
+        o << ", parallel " << options_.max_parallel;
+    }
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
     }

@@ -193,11 +193,32 @@ inline std::uint32_t ordered_score_bits(float value) {
 
 // ------------------------------------------------------------------ 1. QK Norm + RoPE
 
+inline std::int32_t paged_kv_slot(PageTableView pt, int token) noexcept {
+    return pt.slot_ids ? pt.slot_ids[token] : (pt.single_slot ? *pt.single_slot : 0);
+}
+
+inline const std::int32_t* paged_kv_slot_row(PageTableView pt, int token) noexcept {
+    if (!pt.tables) return nullptr;
+    const int slot = paged_kv_slot(pt, token);
+    return pt.tables + static_cast<std::int64_t>(slot) * pt.stride;
+}
+
+inline std::int32_t paged_kv_resolve_row(const std::int32_t* pt_row,
+                                         std::int32_t logical_page) noexcept {
+    return pt_row ? pt_row[logical_page] : logical_page;
+}
+
+inline std::int32_t paged_kv_resolve(PageTableView pt, int token,
+                                     std::int32_t logical_page) noexcept {
+    return paged_kv_resolve_row(paged_kv_slot_row(pt, token), logical_page);
+}
+
 template <int TP>
 void launch_qk_norm_rope(sycl::queue& q, const __nv_bfloat16* qkv, const float* q_norm,
                          const float* k_norm, const int32_t* positions, int32_t tokens,
                          __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                         const int32_t* mrope_positions, const int32_t* mrope_delta) {
+                         const int32_t* mrope_positions, const int32_t* mrope_delta,
+                         PageTableView pt) {
     using G = qsa::Geom<TP>;
     constexpr int kRowsPerTok = G::Heads + G::KVHeads;
     constexpr int kSgPerWg = 8;
@@ -246,18 +267,19 @@ void launch_qk_norm_rope(sycl::queue& q, const __nv_bfloat16* qkv, const float* 
             }
 
             // NeoX RoPE on dims [0, 64): r=0 is dims [0..31], r=1 is dims [32..63] — SAME lane!
-            std::int32_t pt, ph, pw;
+            std::int32_t pos_t, pos_h, pos_w;
             if (mrope_positions != nullptr) {
-                pt = mrope_positions[static_cast<std::int64_t>(token) * 3 + 0];
-                ph = mrope_positions[static_cast<std::int64_t>(token) * 3 + 1];
-                pw = mrope_positions[static_cast<std::int64_t>(token) * 3 + 2];
+                pos_t = mrope_positions[static_cast<std::int64_t>(token) * 3 + 0];
+                pos_h = mrope_positions[static_cast<std::int64_t>(token) * 3 + 1];
+                pos_w = mrope_positions[static_cast<std::int64_t>(token) * 3 + 2];
             } else {
-                const std::int32_t delta = (mrope_delta != nullptr) ? *mrope_delta : 0;
-                pt = ph = pw = positions[token] + delta;
+                const int sl = paged_kv_slot(pt, token);
+                const std::int32_t delta = (mrope_delta != nullptr) ? mrope_delta[sl] : 0;
+                pos_t = pos_h = pos_w = positions[token] + delta;
             }
             float s0, c0, s1, c1;
-            rope_sincos_3d(pt, ph, pw, lane * 2, s0, c0);
-            rope_sincos_3d(pt, ph, pw, lane * 2 + 1, s1, c1);
+            rope_sincos_3d(pos_t, pos_h, pos_w, lane * 2, s0, c0);
+            rope_sincos_3d(pos_t, pos_h, pos_w, lane * 2 + 1, s1, c1);
             float r0a, r0b, r1a, r1b;
             rope_rotate_pair(static_cast<float>(out[0][0]), static_cast<float>(out[1][0]), c0, s0,
                              r0a, r0b);
@@ -286,7 +308,7 @@ void launch_qk_norm_rope(sycl::queue& q, const __nv_bfloat16* qkv, const float* 
 template <int TP>
 void launch_kv_append(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat16* k,
                       const __nv_bfloat16* v, int64_t v_ld, const int32_t* positions,
-                      int32_t tokens) {
+                      int32_t tokens, PageTableView pt) {
     using G = qsa::Geom<TP>;
     const int units = tokens * G::KVHeads;
     constexpr int kSgPerWg = 8;
@@ -311,7 +333,7 @@ void launch_kv_append(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat
                     const int kv_head = unit % G::KVHeads;
                     const int token = unit / G::KVHeads;
                     const int pos = positions[token];
-                    const int page = pos >> kPageShift;
+                    const int page = paged_kv_resolve(pt, token, pos >> kPageShift);
                     const int poff = pos & kPageMask;
 
                     const __nv_bfloat16* k_row =
@@ -378,7 +400,7 @@ void launch_kv_append(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat
                 const int kv_head = unit % G::KVHeads;
                 const int token = unit / G::KVHeads;
                 const int pos = positions[token];
-                const int page = pos >> kPageShift;
+                const int page = paged_kv_resolve(pt, token, pos >> kPageShift);
                 const int poff = pos & kPageMask;
 
                 const __nv_bfloat16* k_row =
@@ -402,8 +424,9 @@ void launch_kv_append(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat
                 const int kv_head = unit % G::KVHeads;
                 const int token = unit / G::KVHeads;
                 const int pos = positions[token];
+                const int page = paged_kv_resolve(pt, token, pos >> kPageShift);
                 const std::int64_t dst = paged_offset(
-                    qsa::kHeadDim, G::KVHeads, pos >> kPageShift, kv_head, pos & kPageMask,
+                    qsa::kHeadDim, G::KVHeads, page, kv_head, pos & kPageMask,
                     lane * 16);
                 const __nv_bfloat16* k_row =
                     k + (static_cast<std::int64_t>(token) * G::KVHeads + kv_head) * qsa::kHeadDim +
@@ -500,7 +523,7 @@ template <QsaKvFormat Format, int TP>
 void launch_attention(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat16* q_in,
                       const __nv_bfloat16* qkv, const int32_t* positions, const int32_t* selected,
                       const int32_t* counts, int32_t tokens, int32_t splits, float* part_o,
-                      float* part_ml, __nv_bfloat16* out) {
+                      float* part_ml, __nv_bfloat16* out, PageTableView pt) {
     using G = qsa::Geom<TP>;
     constexpr bool kRotated = (Format != QsaKvFormat::BF16);
     constexpr int kChunk = 8;  // 8 SG16 subgroups = 8 keys loaded cooperatively per step
@@ -534,6 +557,7 @@ void launch_attention(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat
                 const std::int32_t pos_t = positions[token];
                 const std::int32_t cnt_t = counts != nullptr ? counts[token] : 0;
                 const KeyList list = make_key_list(pos_t, cnt_t);
+                const std::int32_t* pt_row = paged_kv_slot_row(pt, token);
                 const std::int32_t* sel_row =
                     selected != nullptr
                         ? (selected + static_cast<std::int64_t>(token) * qsa::kTopBlocks)
@@ -583,7 +607,7 @@ void launch_attention(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat
                     // Subgroup `g` cooperatively loads & dequantizes key `g` into sK[g], sV[g].
                     if (g < n_chunk) {
                         const int p = list.position(sel_row, k0 + g);
-                        const int page = p >> kPageShift;
+                        const int page = paged_kv_resolve_row(pt_row, p >> kPageShift);
                         const int poff = p & kPageMask;
                         if constexpr (Format == QsaKvFormat::BF16) {
                             const auto* kp = static_cast<const __nv_bfloat16*>(k_plane);
@@ -792,16 +816,17 @@ template <int TP>
 void dispatch_attention(sycl::queue& q, const QsaKvCache& cache, const __nv_bfloat16* q_in,
                         const __nv_bfloat16* qkv, const int32_t* positions,
                         const int32_t* selected, const int32_t* counts, int32_t tokens,
-                        int32_t splits, float* part_o, float* part_ml, __nv_bfloat16* out) {
+                        int32_t splits, float* part_o, float* part_ml, __nv_bfloat16* out,
+                        PageTableView pt) {
     if (cache.format == QsaKvFormat::K8V4) {
         launch_attention<QsaKvFormat::K8V4, TP>(q, cache, q_in, qkv, positions, selected, counts,
-                                                tokens, splits, part_o, part_ml, out);
+                                                tokens, splits, part_o, part_ml, out, pt);
     } else if (cache.format == QsaKvFormat::K8V8) {
         launch_attention<QsaKvFormat::K8V8, TP>(q, cache, q_in, qkv, positions, selected, counts,
-                                                tokens, splits, part_o, part_ml, out);
+                                                tokens, splits, part_o, part_ml, out, pt);
     } else {
         launch_attention<QsaKvFormat::BF16, TP>(q, cache, q_in, qkv, positions, selected, counts,
-                                                tokens, splits, part_o, part_ml, out);
+                                                tokens, splits, part_o, part_ml, out, pt);
     }
 }
 
@@ -819,16 +844,17 @@ static std::size_t split_workspace_bytes(int32_t tokens, int32_t splits, int32_t
 void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float* k_norm,
                       const int32_t* positions, int32_t tokens, __nv_bfloat16* q_out,
                       __nv_bfloat16* k_out, cudaStream_t stream, int32_t tp,
-                      const int32_t* mrope_positions, const int32_t* mrope_delta) {
+                      const int32_t* mrope_positions, const int32_t* mrope_delta,
+                      PageTableView pt) {
     require_tp(tp);
     if (tokens <= 0) return;
     auto& q = sycl_rt::queue(stream);
     if (tp == 1) {
         launch_qk_norm_rope<1>(q, qkv, q_norm, k_norm, positions, tokens, q_out, k_out,
-                               mrope_positions, mrope_delta);
+                               mrope_positions, mrope_delta, pt);
     } else {
         launch_qk_norm_rope<2>(q, qkv, q_norm, k_norm, positions, tokens, q_out, k_out,
-                               mrope_positions, mrope_delta);
+                               mrope_positions, mrope_delta, pt);
     }
 }
 
@@ -889,29 +915,30 @@ QsaKvCache qsa_kv_cache_view(QsaKvFormat format, void* base, int32_t capacity_to
 }
 
 void qsa_kv_append(const QsaKvCache& cache, const __nv_bfloat16* k, const __nv_bfloat16* v,
-                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream) {
+                   int64_t v_ld, const int32_t* positions, int32_t tokens, cudaStream_t stream,
+                   PageTableView pt) {
     require_tp(cache.tp);
     if (tokens <= 0) return;
     auto& q = sycl_rt::queue(stream);
     if (cache.tp == 1) {
-        launch_kv_append<1>(q, cache, k, v, v_ld, positions, tokens);
+        launch_kv_append<1>(q, cache, k, v, v_ld, positions, tokens, pt);
     } else {
-        launch_kv_append<2>(q, cache, k, v, v_ld, positions, tokens);
+        launch_kv_append<2>(q, cache, k, v, v_ld, positions, tokens, pt);
     }
 }
 
 void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qkv,
                                 const float* q_norm, const float* k_norm, const int32_t* positions,
                                 int32_t tokens, __nv_bfloat16* q_out, __nv_bfloat16* k_scratch,
-                                cudaStream_t stream, const int32_t* mrope_positions,
-                                const int32_t* mrope_delta) {
+                                cudaStream_t stream, PageTableView pt,
+                                const int32_t* mrope_positions, const int32_t* mrope_delta) {
     require_tp(cache.tp);
     if (tokens <= 0) return;
     qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream, cache.tp,
-                     mrope_positions, mrope_delta);
+                     mrope_positions, mrope_delta, pt);
     const std::int64_t v_col = (cache.tp == 1) ? qsa::Geom<1>::ValueCol : qsa::Geom<2>::ValueCol;
     const std::int64_t qkv_ld = (cache.tp == 1) ? qsa::Geom<1>::QkvLd : qsa::Geom<2>::QkvLd;
-    qsa_kv_append(cache, k_scratch, qkv + v_col, qkv_ld, positions, tokens, stream);
+    qsa_kv_append(cache, k_scratch, qkv + v_col, qkv_ld, positions, tokens, stream, pt);
 }
 
 size_t indexer_state_bytes(int32_t capacity_tokens) {
@@ -922,7 +949,7 @@ size_t indexer_state_bytes(int32_t capacity_tokens) {
 void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
                      const float* q_norm, const float* k_norm, __nv_bfloat16* ring,
                      __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, cudaStream_t stream,
-                     const int32_t* mrope_positions, const int32_t* mrope_delta,
+                     PageTableView pt, const int32_t* mrope_positions, const int32_t* mrope_delta,
                      int32_t* mrope_ring) {
     if (tokens <= 0) return;
     auto& q = sycl_rt::queue(stream);
@@ -939,8 +966,15 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
             const int row = static_cast<int>(item.get_group_linear_id()) * kSgPerWg +
                             static_cast<int>(sg.get_group_linear_id());
             const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int slot = paged_kv_slot(pt, 0);
+            const __nv_bfloat16* slot_ring =
+                ring + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+            const std::int32_t* pt_row = paged_kv_slot_row(pt, 0);
+            const std::int32_t* slot_mrope_ring =
+                mrope_ring ? (mrope_ring + static_cast<std::int64_t>(slot) * qsa::kRing * 3)
+                           : nullptr;
             const std::int32_t p0 = positions[0];
-            const std::int32_t delta = (mrope_delta != nullptr) ? *mrope_delta : 0;
+            const std::int32_t delta = (mrope_delta != nullptr) ? mrope_delta[slot] : 0;
             const int query_rows = tokens * qsa::kIdxHeads;
             const int block_begin = p0 / qsa::kBlock;
             const int block_end = (p0 + tokens) / qsa::kBlock;
@@ -959,15 +993,15 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                     x[r][0] = static_cast<float>(src[d]);
                     x[r][1] = static_cast<float>(src[d + 1]);
                 }
-                std::int32_t pt, ph, pw;
+                std::int32_t pt_pos, ph_pos, pw_pos;
                 if (mrope_positions != nullptr) {
-                    pt = mrope_positions[static_cast<std::int64_t>(token) * 3 + 0];
-                    ph = mrope_positions[static_cast<std::int64_t>(token) * 3 + 1];
-                    pw = mrope_positions[static_cast<std::int64_t>(token) * 3 + 2];
+                    pt_pos = mrope_positions[static_cast<std::int64_t>(token) * 3 + 0];
+                    ph_pos = mrope_positions[static_cast<std::int64_t>(token) * 3 + 1];
+                    pw_pos = mrope_positions[static_cast<std::int64_t>(token) * 3 + 2];
                 } else {
-                    pt = ph = pw = (p0 + token) + delta;
+                    pt_pos = ph_pos = pw_pos = (p0 + token) + delta;
                 }
-                idx_norm_rope_sg16(sg, lane, x, q_norm, pt, ph, pw,
+                idx_norm_rope_sg16(sg, lane, x, q_norm, pt_pos, ph_pos, pw_pos,
                                    q_idx + static_cast<std::int64_t>(row) * qsa::kIdxDim);
                 return;
             }
@@ -980,7 +1014,7 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                 const __nv_bfloat16* raw =
                     (pos >= p0) ? (idx + static_cast<std::int64_t>(pos - p0) * qsa::kIdxLd +
                                    qsa::kIdxHeads * qsa::kIdxDim)
-                                : (ring + (pos % qsa::kRing) * qsa::kIdxDim);
+                                : (slot_ring + (pos % qsa::kRing) * qsa::kIdxDim);
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int d = r * 32 + lane * 2;
@@ -1005,16 +1039,17 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                 } else {
                     bt = bh = bw = bpos + delta;
                 }
-            } else if (mrope_ring != nullptr) {
-                const int slot = (bpos % qsa::kRing) * 3;
-                bt = mrope_ring[slot + 0];
-                bh = mrope_ring[slot + 1];
-                bw = mrope_ring[slot + 2];
+            } else if (slot_mrope_ring != nullptr) {
+                const int mslot = (bpos % qsa::kRing) * 3;
+                bt = slot_mrope_ring[mslot + 0];
+                bh = slot_mrope_ring[mslot + 1];
+                bw = slot_mrope_ring[mslot + 2];
             } else {
                 bt = bh = bw = bpos + delta;
             }
+            const int phys_block = (paged_kv_resolve_row(pt_row, block >> 4) << 4) | (block & 15);
             idx_norm_rope_sg16(sg, lane, x, k_norm, bt, bh, bw,
-                               block_keys + static_cast<std::int64_t>(block) * qsa::kIdxDim);
+                               block_keys + static_cast<std::int64_t>(phys_block) * qsa::kIdxDim);
         });
 
     // Kernel 2: update raw-key ring (and optional M-RoPE position ring) with the batch's last min(T, 16) positions.
@@ -1022,6 +1057,12 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
         sycl::nd_range<1>(256, 256),
         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
             const int tid = static_cast<int>(item.get_local_linear_id());
+            const int slot = paged_kv_slot(pt, 0);
+            __nv_bfloat16* slot_ring =
+                ring + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+            std::int32_t* slot_mrope_ring =
+                mrope_ring ? (mrope_ring + static_cast<std::int64_t>(slot) * qsa::kRing * 3)
+                           : nullptr;
             const std::int32_t p0 = positions[0];
             const int first = (tokens > qsa::kRing) ? (tokens - qsa::kRing) : 0;
             const int count = tokens - first;
@@ -1033,23 +1074,124 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
                     idx + static_cast<std::int64_t>(tok) * qsa::kIdxLd +
                     qsa::kIdxHeads * qsa::kIdxDim + ch * 8);
                 *reinterpret_cast<sycl::uint4*>(
-                    ring + ((p0 + tok) % qsa::kRing) * qsa::kIdxDim + ch * 8) = val;
+                    slot_ring + ((p0 + tok) % qsa::kRing) * qsa::kIdxDim + ch * 8) = val;
             }
-            if (mrope_ring != nullptr && tid < count) {
+            if (slot_mrope_ring != nullptr && tid < count) {
                 const int tok = first + tid;
-                const int slot = ((p0 + tok) % qsa::kRing) * 3;
+                const int mslot = ((p0 + tok) % qsa::kRing) * 3;
                 if (mrope_positions != nullptr) {
                     const std::int64_t ti = static_cast<std::int64_t>(tok) * 3;
-                    mrope_ring[slot + 0] = mrope_positions[ti + 0];
-                    mrope_ring[slot + 1] = mrope_positions[ti + 1];
-                    mrope_ring[slot + 2] = mrope_positions[ti + 2];
+                    slot_mrope_ring[mslot + 0] = mrope_positions[ti + 0];
+                    slot_mrope_ring[mslot + 1] = mrope_positions[ti + 1];
+                    slot_mrope_ring[mslot + 2] = mrope_positions[ti + 2];
                 } else {
-                    const std::int32_t delta = (mrope_delta != nullptr) ? *mrope_delta : 0;
+                    const std::int32_t delta = (mrope_delta != nullptr) ? mrope_delta[slot] : 0;
                     const std::int32_t rp = (p0 + tok) + delta;
-                    mrope_ring[slot + 0] = rp;
-                    mrope_ring[slot + 1] = rp;
-                    mrope_ring[slot + 2] = rp;
+                    slot_mrope_ring[mslot + 0] = rp;
+                    slot_mrope_ring[mslot + 1] = rp;
+                    slot_mrope_ring[mslot + 2] = rp;
                 }
+            }
+        });
+}
+
+void indexer_prepare_batched(const __nv_bfloat16* idx, const int32_t* positions, int32_t tokens,
+                             const float* q_norm, const float* k_norm, __nv_bfloat16* ring_base,
+                             __nv_bfloat16* block_keys, __nv_bfloat16* q_idx, PageTableView pt,
+                             cudaStream_t stream, const int32_t* mrope_delta,
+                             int32_t* mrope_ring_base) {
+    if (tokens <= 0) return;
+    auto& q = sycl_rt::queue(stream);
+    // 1 WG per token (5 SG16s = 80 threads): sg 0..3 = 4 query heads, sg 4 = completed block key.
+    constexpr int kWg = 5 * 16;
+    q.parallel_for(
+        sycl::nd_range<1>(static_cast<std::size_t>(tokens) * kWg, kWg),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            const int b = static_cast<int>(item.get_group_linear_id());
+            const int tid = static_cast<int>(item.get_local_linear_id());
+            auto sg = item.get_sub_group();
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+
+            const int slot = paged_kv_slot(pt, b);
+            const std::int32_t pos = positions[b];
+            const std::int32_t delta = (mrope_delta != nullptr) ? mrope_delta[slot] : 0;
+            __nv_bfloat16* slot_ring =
+                ring_base + static_cast<std::int64_t>(slot) * qsa::kRing * qsa::kIdxDim;
+            std::int32_t* slot_mrope_ring =
+                mrope_ring_base
+                    ? (mrope_ring_base + static_cast<std::int64_t>(slot) * qsa::kRing * 3)
+                    : nullptr;
+
+            if (sg_id < qsa::kIdxHeads) {
+                const __nv_bfloat16* src =
+                    idx + static_cast<std::int64_t>(b) * qsa::kIdxLd + sg_id * qsa::kIdxDim;
+                float x[4][2];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int d = r * 32 + lane * 2;
+                    x[r][0] = static_cast<float>(src[d]);
+                    x[r][1] = static_cast<float>(src[d + 1]);
+                }
+                const std::int32_t rp = pos + delta;
+                idx_norm_rope_sg16(
+                    sg, lane, x, q_norm, rp, rp, rp,
+                    q_idx + (static_cast<std::int64_t>(b) * qsa::kIdxHeads + sg_id) * qsa::kIdxDim);
+            } else if ((pos & (qsa::kBlock - 1)) == (qsa::kBlock - 1)) {
+                const int block = pos / qsa::kBlock;
+                const int bpos = block * qsa::kBlock;
+                float sum[4][2] = {};
+#pragma unroll
+                for (int j = 0; j < qsa::kBlock; ++j) {
+                    const __nv_bfloat16* raw =
+                        (j == qsa::kBlock - 1)
+                            ? (idx + static_cast<std::int64_t>(b) * qsa::kIdxLd +
+                               qsa::kIdxHeads * qsa::kIdxDim)
+                            : (slot_ring + ((bpos + j) % qsa::kRing) * qsa::kIdxDim);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int d = r * 32 + lane * 2;
+                        sum[r][0] += static_cast<float>(raw[d]);
+                        sum[r][1] += static_cast<float>(raw[d + 1]);
+                    }
+                }
+                float x[4][2];
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    x[r][0] = static_cast<float>(__float2bfloat16_rn(sum[r][0] * 0.25f));
+                    x[r][1] = static_cast<float>(__float2bfloat16_rn(sum[r][1] * 0.25f));
+                }
+                std::int32_t bt, bh, bw;
+                if (slot_mrope_ring != nullptr) {
+                    const int mslot = (bpos % qsa::kRing) * 3;
+                    bt = slot_mrope_ring[mslot + 0];
+                    bh = slot_mrope_ring[mslot + 1];
+                    bw = slot_mrope_ring[mslot + 2];
+                } else {
+                    bt = bh = bw = bpos + delta;
+                }
+                const std::int32_t* pt_row = paged_kv_slot_row(pt, b);
+                const int phys_block =
+                    (paged_kv_resolve_row(pt_row, block >> 4) << 4) | (block & 15);
+                idx_norm_rope_sg16(
+                    sg, lane, x, k_norm, bt, bh, bw,
+                    block_keys + static_cast<std::int64_t>(phys_block) * qsa::kIdxDim);
+            }
+
+            sycl::group_barrier(item.get_group());
+            if (tid < 16) {
+                const auto val = *reinterpret_cast<const sycl::uint4*>(
+                    idx + static_cast<std::int64_t>(b) * qsa::kIdxLd +
+                    qsa::kIdxHeads * qsa::kIdxDim + tid * 8);
+                *reinterpret_cast<sycl::uint4*>(
+                    slot_ring + (pos % qsa::kRing) * qsa::kIdxDim + tid * 8) = val;
+            }
+            if (tid == 0 && slot_mrope_ring != nullptr) {
+                const int mslot = (pos % qsa::kRing) * 3;
+                const std::int32_t rp = pos + delta;
+                slot_mrope_ring[mslot + 0] = rp;
+                slot_mrope_ring[mslot + 1] = rp;
+                slot_mrope_ring[mslot + 2] = rp;
             }
         });
 }
@@ -1062,7 +1204,7 @@ size_t indexer_score_workspace_bytes(int32_t tokens, int32_t max_blocks) {
 void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_keys,
                         const int32_t* positions, int32_t tokens, int32_t max_blocks,
                         void* workspace, size_t workspace_bytes, int32_t* selected,
-                        int32_t* counts, cudaStream_t stream) {
+                        int32_t* counts, cudaStream_t stream, PageTableView pt) {
     if (tokens <= 0) return;
     if (max_blocks < 0) throw std::invalid_argument("indexer_score_topk: negative max_blocks");
     const bool need_scores = max_blocks > qsa::kTopBlocks;
@@ -1081,6 +1223,8 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
         const int32_t* pos_chunk = positions + begin;
         int32_t* sel_chunk = selected + static_cast<std::int64_t>(begin) * qsa::kTopBlocks;
         int32_t* cnt_chunk = counts + begin;
+        PageTableView chunk_pt = pt;
+        if (chunk_pt.slot_ids) chunk_pt.slot_ids += begin;
 
         if (need_scores) {
             // 1 SG16 per (query, block), 8 SG16 per WG (128 threads).
@@ -1102,8 +1246,10 @@ void indexer_score_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* block_k
                     const int lane = static_cast<int>(sg.get_local_linear_id());
                     const int d0 = lane * 8;
 
+                    const std::int32_t* pt_row = paged_kv_slot_row(chunk_pt, t);
+                    const int phys_b = (paged_kv_resolve_row(pt_row, b >> 4) << 4) | (b & 15);
                     const __nv_bfloat16* kb =
-                        block_keys + static_cast<std::int64_t>(b) * qsa::kIdxDim + d0;
+                        block_keys + static_cast<std::int64_t>(phys_b) * qsa::kIdxDim + d0;
                     float kv[8];
 #pragma unroll
                     for (int i = 0; i < 8; ++i) kv[i] = static_cast<float>(kb[i]);
@@ -1279,7 +1425,7 @@ size_t qsa_attention_workspace_bytes(int32_t max_tokens, int32_t tp) {
 void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q_in, const __nv_bfloat16* qkv,
                    const int32_t* positions, const int32_t* selected, const int32_t* counts,
                    int32_t tokens, void* workspace, size_t workspace_bytes, __nv_bfloat16* out,
-                   cudaStream_t stream) {
+                   cudaStream_t stream, PageTableView pt) {
     require_tp(cache.tp);
     if (tokens <= 0) return;
     const int32_t splits = qsa_attention_splits(tokens);
@@ -1298,10 +1444,10 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q_in, const __n
     auto& q = sycl_rt::queue(stream);
     if (cache.tp == 1) {
         dispatch_attention<1>(q, cache, q_in, qkv, positions, selected, counts, tokens, splits,
-                              part_o, part_ml, out);
+                              part_o, part_ml, out, pt);
     } else {
         dispatch_attention<2>(q, cache, q_in, qkv, positions, selected, counts, tokens, splits,
-                              part_o, part_ml, out);
+                              part_o, part_ml, out, pt);
     }
 }
 

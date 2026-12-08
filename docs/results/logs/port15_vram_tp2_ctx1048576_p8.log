@@ -1,0 +1,7 @@
+[2026-12-07 23:46:59.523] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.34s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-07 23:47:04.010] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 4.49s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-07 23:47:06.436] [info] runtime ready in 9.8 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 5.91 GiB, workspace 1.35 GiB, PLE mmap 19.07 GiB, ctx 1048576, chunk 4096, kv k8v8, dense fp8, mtp off, parallel 8
+2026-12-07 23:47:06.440 info [qwengine-serve] engine ready: Qwen4-35B-A3B (15.5 s), tp=2 parallel=8 ctx=1048576, VRAM 9.74 GiB weights + 7.26 GiB state/ws
+2026-12-07 23:47:06.664 info [qwengine-serve] warmup 0.22 s
+2026-12-07 23:47:06.664 info [qwengine-serve] serving qwen4-35b-a3b on http://127.0.0.1:18765/v1
+2026-12-07 23:47:06.666 info [qwengine-serve] server stopped

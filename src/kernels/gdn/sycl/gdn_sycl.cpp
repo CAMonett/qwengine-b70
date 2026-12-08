@@ -223,6 +223,37 @@ void launch_conv_decode(sycl::queue& q, const __nv_bfloat16* qkvz, const float* 
 }
 
 template <int TP>
+void launch_conv_decode_batched(sycl::queue& q, const __nv_bfloat16* qkvz, const float* conv_w,
+                                const GdnStatePool& pool, std::int32_t layer,
+                                const std::int32_t* slot_ids, std::int32_t tokens,
+                                __nv_bfloat16* conv_out) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr std::int64_t kConvC = D::kConvChannels;
+    constexpr std::int64_t kXLd = D::kQkvzLd;
+    constexpr int kWg = 64;
+    __nv_bfloat16* conv_states = pool.conv;
+    q.parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<std::size_t>(tokens),
+                                         static_cast<std::size_t>(kConvC)),
+                          sycl::range<2>(1, kWg)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+            const std::int64_t tok = static_cast<std::int64_t>(item.get_group(0));
+            const std::int64_t c = static_cast<std::int64_t>(item.get_global_id(1));
+            const std::int32_t sl = slot_ids[tok];
+            const auto w = *reinterpret_cast<const sycl::float4*>(conv_w + c * 4);
+            __nv_bfloat16* hist = conv_states + conv_layer_offset<TP>(sl, layer);
+            const __nv_bfloat16 s0 = hist[c];
+            const __nv_bfloat16 s1 = hist[kConvC + c];
+            const __nv_bfloat16 s2 = hist[2 * kConvC + c];
+            const __nv_bfloat16 x0 = qkvz[tok * kXLd + c];
+            conv_out[tok * kConvC + c] = __float2bfloat16_rn(conv4_silu(w, s0, s1, s2, x0));
+            hist[c] = s1;
+            hist[kConvC + c] = s2;
+            hist[2 * kConvC + c] = x0;
+        });
+}
+
+template <int TP>
 void launch_conv_record(sycl::queue& q, const __nv_bfloat16* qkvz, const float* conv_w,
                         const GdnStatePool& pool, std::int32_t layer,
                         const GdnStepControl* control, const GdnRecords& records,
@@ -498,6 +529,132 @@ void launch_rec_norm_decode(sycl::queue& q, const __nv_bfloat16* conv_out, const
 }
 
 template <int TP>
+void launch_rec_norm_decode_batched(sycl::queue& q, const __nv_bfloat16* conv_out, const float* ab,
+                                    const float* A_log, const float* dt_bias,
+                                    const __nv_bfloat16* z, std::int32_t z_ld, const float* norm_w,
+                                    const GdnStatePool& pool, std::int32_t layer,
+                                    const std::int32_t* slot_ids, std::int32_t tokens,
+                                    __nv_bfloat16* out) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr int kVHeads = D::kValueHeads;
+    constexpr std::int64_t kConvC = D::kConvChannels;
+    constexpr std::int64_t kAbLd = D::kAbLd;
+    constexpr std::int64_t kValDim = D::kValueDim;
+    constexpr int kSgs = kStateDim / kDvPerSg;  // 64
+    constexpr int kWg = kSgs * kSgSize;         // 1024
+    const std::int64_t z_ld64 = static_cast<std::int64_t>(z_ld);
+    float* recurrent = pool.recurrent;
+
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> s_q(kStateDim, cgh);
+        sycl::local_accessor<float, 1> s_k(kStateDim, cgh);
+        sycl::local_accessor<__nv_bfloat16, 1> s_core(kStateDim, cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(static_cast<std::size_t>(tokens * kVHeads) * kWg, kWg),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int wg = static_cast<int>(item.get_group_linear_id());
+                const int tok = wg / kVHeads;
+                const int vh = wg - tok * kVHeads;
+                const int qh = vh / kGroup;
+                const std::int32_t sl = slot_ids[tok];
+                auto sg = item.get_sub_group();
+                const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                const int lane = static_cast<int>(sg.get_local_linear_id());
+                const int dv_base = sg_id * kDvPerSg;
+                const int dqk_base = lane * kQkPerLane;
+
+                const __nv_bfloat16* q_ptr = conv_out + static_cast<std::int64_t>(tok) * kConvC;
+                const __nv_bfloat16* k_ptr = q_ptr + D::kKeyDim;
+                const __nv_bfloat16* v_ptr = q_ptr + 2 * D::kKeyDim;
+                const float* ab_row = ab + static_cast<std::int64_t>(tok) * kAbLd;
+
+                if (sg_id == 0) {
+                    float raw_k[8];
+                    load_raw_qk8(k_ptr + static_cast<std::int64_t>(qh) * kStateDim, dqk_base,
+                                 raw_k);
+                    const float kf = head_l2_scale_sg16(sg, raw_k);
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) s_k[dqk_base + c] = raw_k[c] * kf;
+                } else if (sg_id == 1) {
+                    float raw_q[8];
+                    load_raw_qk8(q_ptr + static_cast<std::int64_t>(qh) * kStateDim, dqk_base,
+                                 raw_q);
+                    const float qf = head_l2_scale_sg16(sg, raw_q);
+#pragma unroll
+                    for (int c = 0; c < 8; ++c) s_q[dqk_base + c] = raw_q[c] * qf;
+                }
+
+                const float g_val =
+                    -sycl::exp(A_log[vh]) * softplus_f(ab_row[vh] + dt_bias[vh]);
+                const float alpha = sycl::exp(g_val);
+                const float bv = sigmoid_f(ab_row[kVHeads + vh]);
+
+                const std::int64_t head_off = static_cast<std::int64_t>(vh) * kStateDim * kStateDim;
+                float* state_ptr = recurrent + state_layer_offset<TP>(sl, layer) + head_off;
+                float state[2][8];
+                load_state_2x8(state_ptr, dv_base, dqk_base, state);
+
+                sycl::group_barrier(item.get_group());
+
+                float key[8], query[8];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    key[c] = s_k[dqk_base + c];
+                    query[c] = s_q[dqk_base + c];
+                }
+                const __nv_bfloat16* vh_ptr = v_ptr + static_cast<std::int64_t>(vh) * kStateDim;
+                const float v0 = static_cast<float>(vh_ptr[dv_base]);
+                const float v1 = static_cast<float>(vh_ptr[dv_base + 1]);
+
+                step_state_2x8(sg, state, key, alpha, bv, v0, v1);
+
+                float o0, o1;
+                query_state_2x8(sg, state, query, o0, o1);
+                if (lane == 0) {
+                    s_core[dv_base] = __float2bfloat16_rn(o0);
+                    s_core[dv_base + 1] = __float2bfloat16_rn(o1);
+                }
+                store_state_2x8(state_ptr, dv_base, dqk_base, state);
+
+                sycl::group_barrier(item.get_group());
+
+                if (sg_id == 0) {
+                    const int d = lane * 8;
+                    float cv[8], zv[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) cv[i] = static_cast<float>(s_core[d + i]);
+                    load_raw_qk8(z + static_cast<std::int64_t>(tok) * z_ld64 +
+                                     static_cast<std::int64_t>(vh) * kStateDim + d,
+                                 0, zv);
+
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) sum = sycl::fma(cv[i], cv[i], sum);
+                    sum = sg16_sum(sg, sum);
+                    const float inv =
+                        sycl::rsqrt(sum * (1.0f / static_cast<float>(kStateDim)) + 1.0e-6f);
+
+                    const auto w0 = *reinterpret_cast<const sycl::float4*>(norm_w + d);
+                    const auto w1 = *reinterpret_cast<const sycl::float4*>(norm_w + d + 4);
+                    const float wv[8] = {w0.x(), w0.y(), w0.z(), w0.w(),
+                                         w1.x(), w1.y(), w1.z(), w1.w()};
+
+                    alignas(16) __nv_bfloat16 o[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float n = static_cast<float>(__float2bfloat16_rn(cv[i] * inv));
+                        o[i] = __float2bfloat16_rn(n * wv[i] * sigmoid_f(zv[i]));
+                    }
+                    *reinterpret_cast<sycl::uint4*>(
+                        out + static_cast<std::int64_t>(tok) * kValDim +
+                        static_cast<std::int64_t>(vh) * kStateDim + d) =
+                        *reinterpret_cast<const sycl::uint4*>(o);
+                }
+            });
+    });
+}
+
+template <int TP>
 void launch_rec_norm_record(sycl::queue& q, const __nv_bfloat16* conv_out, const float* ab,
                             const float* A_log, const float* dt_bias, const __nv_bfloat16* z,
                             std::int32_t z_ld, const float* norm_w, const GdnStatePool& pool,
@@ -716,6 +873,77 @@ void launch_rec_decode(sycl::queue& q, const __nv_bfloat16* conv_out, const floa
             query_state_2x8(sg, state, query, o0, o1);
             if (lane == 0) {
                 __nv_bfloat16* dst = core + static_cast<std::int64_t>(vh) * kStateDim + dv_base;
+                dst[0] = __float2bfloat16_rn(o0);
+                dst[1] = __float2bfloat16_rn(o1);
+            }
+            store_state_2x8(state_ptr, dv_base, dqk_base, state);
+        });
+}
+
+template <int TP>
+void launch_rec_decode_batched(sycl::queue& q, const __nv_bfloat16* conv_out, const float* g,
+                               const float* beta, const GdnStatePool& pool, std::int32_t layer,
+                               const std::int32_t* slot_ids, std::int32_t tokens,
+                               __nv_bfloat16* core) {
+    using D = gdn_dims::Sharded<TP>;
+    constexpr int kVHeads = D::kValueHeads;
+    constexpr std::int64_t kConvC = D::kConvChannels;
+    constexpr std::int64_t kValDim = D::kValueDim;
+    constexpr int kWg = kNumSg * kSgSize;  // 128
+    constexpr int kTilesPerTok = kVHeads * kStateTiles;
+    float* recurrent = pool.recurrent;
+
+    q.parallel_for(
+        sycl::nd_range<1>(static_cast<std::size_t>(tokens * kTilesPerTok) * kWg, kWg),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            const int wg = static_cast<int>(item.get_group_linear_id());
+            const int tok = wg / kTilesPerTok;
+            const int tile = wg - tok * kTilesPerTok;
+            const std::int32_t sl = slot_ids[tok];
+            auto sg = item.get_sub_group();
+            const int sg_id = static_cast<int>(sg.get_group_linear_id());
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+
+            const int vh = tile % kVHeads;
+            const int st = tile / kVHeads;
+            const int qh = vh / kGroup;
+            const int dv_base = st * kBlockDv + sg_id * kDvPerSg;
+            const int dqk_base = lane * kQkPerLane;
+            const std::int64_t head_off = static_cast<std::int64_t>(vh) * kStateDim * kStateDim;
+
+            const __nv_bfloat16* q_ptr = conv_out + static_cast<std::int64_t>(tok) * kConvC;
+            const __nv_bfloat16* k_ptr = q_ptr + D::kKeyDim;
+            const __nv_bfloat16* v_ptr = q_ptr + 2 * D::kKeyDim;
+
+            float* state_ptr = recurrent + state_layer_offset<TP>(sl, layer) + head_off;
+            float state[2][8];
+            load_state_2x8(state_ptr, dv_base, dqk_base, state);
+
+            float raw_k[8], raw_q[8];
+            load_raw_qk8(k_ptr + static_cast<std::int64_t>(qh) * kStateDim, dqk_base, raw_k);
+            const float kf = head_l2_scale_sg16(sg, raw_k);
+            load_raw_qk8(q_ptr + static_cast<std::int64_t>(qh) * kStateDim, dqk_base, raw_q);
+            const float qf = head_l2_scale_sg16(sg, raw_q);
+
+            float key[8], query[8];
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                key[c] = raw_k[c] * kf;
+                query[c] = raw_q[c] * qf;
+            }
+            const float alpha = sycl::exp(g[tok * kVHeads + vh]);
+            const float bv = beta[tok * kVHeads + vh];
+            const __nv_bfloat16* vh_ptr = v_ptr + static_cast<std::int64_t>(vh) * kStateDim;
+            const float v0 = static_cast<float>(vh_ptr[dv_base]);
+            const float v1 = static_cast<float>(vh_ptr[dv_base + 1]);
+
+            step_state_2x8(sg, state, key, alpha, bv, v0, v1);
+
+            float o0, o1;
+            query_state_2x8(sg, state, query, o0, o1);
+            if (lane == 0) {
+                __nv_bfloat16* dst = core + static_cast<std::int64_t>(tok) * kValDim +
+                                     static_cast<std::int64_t>(vh) * kStateDim + dv_base;
                 dst[0] = __float2bfloat16_rn(o0);
                 dst[1] = __float2bfloat16_rn(o1);
             }
@@ -1469,6 +1697,25 @@ void gdn_conv_decode(const __nv_bfloat16* qkvz, const float* conv_w, const GdnSt
     }
 }
 
+void gdn_conv_decode_batched(const __nv_bfloat16* qkvz, const float* conv_w,
+                             const GdnStatePool& pool, std::int32_t layer,
+                             const std::int32_t* slot_ids, std::int32_t tokens,
+                             __nv_bfloat16* conv_out, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_conv_decode_batched";
+    require(tokens >= 1 && tokens <= kMaxWidth, kOp, "tokens must be 1..16");
+    require(pool.tp == 1 || pool.tp == 2, kOp, "tp must be 1 or 2");
+    require(layer >= 0 && layer < gdn_dims::kLayers && pool.slots >= 1, kOp, "invalid layer or slots");
+    require(aligned(pool.conv, 4) && aligned(slot_ids, 4), kOp, "invalid pool or slot_ids");
+    require(aligned(qkvz, 4) && aligned(conv_w, 16) && aligned(conv_out, 4), kOp,
+            "invalid tensor pointer");
+    auto& q = sycl_rt::queue(stream);
+    if (pool.tp == 1) {
+        launch_conv_decode_batched<1>(q, qkvz, conv_w, pool, layer, slot_ids, tokens, conv_out);
+    } else {
+        launch_conv_decode_batched<2>(q, qkvz, conv_w, pool, layer, slot_ids, tokens, conv_out);
+    }
+}
+
 void gdn_conv_record(const __nv_bfloat16* qkvz, const float* conv_w, const GdnStatePool& pool,
                      std::int32_t layer, const GdnStepControl* control, const GdnRecords& records,
                      std::int32_t tokens, __nv_bfloat16* conv_out, cudaStream_t stream) {
@@ -1553,6 +1800,25 @@ void gdn_recurrent_decode(const __nv_bfloat16* conv_out, const float* g, const f
     }
 }
 
+void gdn_recurrent_decode_batched(const __nv_bfloat16* conv_out, const float* g, const float* beta,
+                                  const GdnStatePool& pool, std::int32_t layer,
+                                  const std::int32_t* slot_ids, std::int32_t tokens,
+                                  __nv_bfloat16* core, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_recurrent_decode_batched";
+    require(tokens >= 1 && tokens <= kMaxWidth, kOp, "tokens must be 1..16");
+    require(pool.tp == 1 || pool.tp == 2, kOp, "tp must be 1 or 2");
+    require(layer >= 0 && layer < gdn_dims::kLayers && pool.slots >= 1, kOp, "invalid layer or slots");
+    require(aligned(pool.recurrent, 16) && aligned(slot_ids, 4), kOp, "invalid pool or slot_ids");
+    require(aligned(conv_out, 16) && aligned(g, 4) && aligned(beta, 4) && aligned(core, 2), kOp,
+            "invalid tensor pointer");
+    auto& q = sycl_rt::queue(stream);
+    if (pool.tp == 1) {
+        launch_rec_decode_batched<1>(q, conv_out, g, beta, pool, layer, slot_ids, tokens, core);
+    } else {
+        launch_rec_decode_batched<2>(q, conv_out, g, beta, pool, layer, slot_ids, tokens, core);
+    }
+}
+
 void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const float* beta,
                           const GdnStatePool& pool, std::int32_t layer,
                           const GdnStepControl* control, const GdnRecords& records,
@@ -1617,6 +1883,33 @@ void gdn_recurrent_norm_record(const __nv_bfloat16* conv_out, const float* ab,
     } else {
         launch_rec_norm_record<2>(q, conv_out, ab, A_log, dt_bias, z, z_ld, norm_w, pool, layer,
                                   control, records, tokens, out);
+    }
+}
+
+void gdn_recurrent_norm_decode_batched(const __nv_bfloat16* conv_out, const float* ab,
+                                       const float* A_log, const float* dt_bias,
+                                       const __nv_bfloat16* z, std::int32_t z_ld,
+                                       const float* norm_w, const GdnStatePool& pool,
+                                       std::int32_t layer, const std::int32_t* slot_ids,
+                                       std::int32_t tokens, __nv_bfloat16* out,
+                                       float* /*scratch_g*/, float* /*scratch_beta*/,
+                                       __nv_bfloat16* /*scratch_core*/, cudaStream_t stream) {
+    constexpr const char* kOp = "gdn_recurrent_norm_decode_batched";
+    require(tokens >= 1 && tokens <= kMaxWidth, kOp, "tokens must be 1..16");
+    require(pool.tp == 1 || pool.tp == 2, kOp, "tp must be 1 or 2");
+    require(layer >= 0 && layer < gdn_dims::kLayers && pool.slots >= 1, kOp, "invalid layer or slots");
+    require(aligned(pool.recurrent, 16) && aligned(slot_ids, 4), kOp, "invalid pool or slot_ids");
+    require(aligned(conv_out, 16) && aligned(ab, 4) && aligned(A_log, 4) && aligned(dt_bias, 4) &&
+                aligned(z, 16) && aligned(norm_w, 16) && aligned(out, 16),
+            kOp, "invalid tensor pointer");
+    require(z_ld >= gdn_dims::kValueDim / pool.tp && z_ld % 8 == 0, kOp, "invalid z row stride");
+    auto& q = sycl_rt::queue(stream);
+    if (pool.tp == 1) {
+        launch_rec_norm_decode_batched<1>(q, conv_out, ab, A_log, dt_bias, z, z_ld, norm_w, pool,
+                                          layer, slot_ids, tokens, out);
+    } else {
+        launch_rec_norm_decode_batched<2>(q, conv_out, ab, A_log, dt_bias, z, z_ld, norm_w, pool,
+                                          layer, slot_ids, tokens, out);
     }
 }
 

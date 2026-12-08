@@ -475,14 +475,14 @@ void test_qsa_mrope(cudaStream_t stream) {
             static_cast<const __nv_bfloat16*>(d_idx1.p), static_cast<const std::int32_t*>(d_pos1.p),
             T1, static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
             static_cast<__nv_bfloat16*>(d_ring.p), static_cast<__nv_bfloat16*>(d_bkeys.p),
-            static_cast<__nv_bfloat16*>(d_qidx1.p), stream,
+            static_cast<__nv_bfloat16*>(d_qidx1.p), stream, kernels::PageTableView{},
             static_cast<const std::int32_t*>(d_mpos1.p), nullptr,
             static_cast<std::int32_t*>(d_mring.p));
         kernels::indexer_prepare(
             static_cast<const __nv_bfloat16*>(d_idx2.p), static_cast<const std::int32_t*>(d_pos2.p),
             T2, static_cast<const float*>(d_qn.p), static_cast<const float*>(d_kn.p),
             static_cast<__nv_bfloat16*>(d_ring.p), static_cast<__nv_bfloat16*>(d_bkeys.p),
-            static_cast<__nv_bfloat16*>(d_qidx2.p), stream, nullptr,
+            static_cast<__nv_bfloat16*>(d_qidx2.p), stream, kernels::PageTableView{}, nullptr,
             static_cast<const std::int32_t*>(d_delta.p), static_cast<std::int32_t*>(d_mring.p));
         CUDA_CHECK(cudaStreamSynchronize(stream));
 

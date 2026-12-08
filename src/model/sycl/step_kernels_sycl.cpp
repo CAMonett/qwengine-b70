@@ -150,6 +150,49 @@ void step_copy(void* dst, const void* src, std::size_t bytes, cudaStream_t s) {
         });
 }
 
+void step_prepare_single_slot(const StepInDev* in, kernels::GdnStepControl* gdn_control,
+                              const kernels::SamplingConfig* configs_array,
+                              kernels::SamplingConfig* active_config,
+                              const StepDraftDists* slot_dists, StepDraftDists* active_dists,
+                              cudaStream_t s) {
+    auto& q = sycl_rt::queue(s);
+    static_assert(sizeof(StepDraftDists::next) % 16 == 0, "StepDraftDists::next must be 16B aligned");
+    constexpr int kNextVecs = static_cast<int>(sizeof(StepDraftDists::next) / 16);
+    q.parallel_for(
+        sycl::nd_range<1>(32, 32),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            const int tid = static_cast<int>(item.get_local_linear_id());
+            const int slot = in->slot;
+            if (tid == 0) {
+                gdn_control->source_slot = slot;
+                gdn_control->destination_slot = slot;
+                if (configs_array && active_config) {
+                    *active_config = configs_array[slot];
+                }
+            }
+            if (slot_dists && active_dists) {
+                const auto* src = reinterpret_cast<const sycl::int4*>(slot_dists[slot].next);
+                auto* dst = reinterpret_cast<sycl::int4*>(active_dists->next);
+                for (int i = tid; i < kNextVecs; i += 32) dst[i] = src[i];
+            }
+        });
+}
+
+void step_save_slot_dists(const StepInDev* in, const StepDraftDists* active_dists,
+                          StepDraftDists* slot_dists, cudaStream_t s) {
+    auto& q = sycl_rt::queue(s);
+    constexpr int kNextVecs = static_cast<int>(sizeof(StepDraftDists::next) / 16);
+    q.parallel_for(
+        sycl::nd_range<1>(32, 32),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+            const int tid = static_cast<int>(item.get_local_linear_id());
+            const int slot = in->slot;
+            const auto* src = reinterpret_cast<const sycl::int4*>(active_dists->next);
+            auto* dst = reinterpret_cast<sycl::int4*>(slot_dists[slot].next);
+            for (int i = tid; i < kNextVecs; i += 32) dst[i] = src[i];
+        });
+}
+
 void step_finish_single(const StepInDev* in, StepOutDev* out, cudaStream_t s) {
     auto& q = sycl_rt::queue(s);
     q.single_task([=]() {

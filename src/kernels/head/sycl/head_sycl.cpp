@@ -331,9 +331,10 @@ void check_drafts(std::int32_t token_domain, std::int32_t k, const char* what) {
 
 void launch_sample(const float* logits, std::int32_t T, std::int32_t token_domain,
                    std::int32_t row_stride, const SamplingConfig* config,
-                   const std::int32_t* positions, std::int32_t purpose, std::int32_t* out,
-                   const DraftArgs& draft, void* workspace, std::size_t workspace_bytes,
-                   cudaStream_t stream, const char* what) {
+                   const std::int32_t* slot_ids, const std::int32_t* positions,
+                   std::int32_t purpose, std::int32_t* out, const DraftArgs& draft,
+                   void* workspace, std::size_t workspace_bytes, cudaStream_t stream,
+                   const char* what) {
     check_route(token_domain, T, what);
     const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, T);
     if (workspace_bytes < layout.bytes) {
@@ -362,7 +363,7 @@ void launch_sample(const float* logits, std::int32_t T, std::int32_t token_domai
                 const int sg_id = static_cast<int>(sg.get_group_linear_id());
                 const int lane = static_cast<int>(sg.get_local_linear_id());
 
-                const SamplingConfig cfg = *config;
+                const SamplingConfig cfg = slot_ids ? config[slot_ids[col]] : *config;
                 const bool greedy = !(cfg.temperature > 0.0f);
                 const bool penalties =
                     cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
@@ -450,7 +451,7 @@ void launch_sample(const float* logits, std::int32_t T, std::int32_t token_domai
                 const int sg_id = static_cast<int>(sg.get_group_linear_id());
                 const int lane = static_cast<int>(sg.get_local_linear_id());
 
-                const SamplingConfig cfg = *config;
+                const SamplingConfig cfg = slot_ids ? config[slot_ids[col]] : *config;
                 const bool greedy = !(cfg.temperature > 0.0f);
                 const int cap = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
 
@@ -698,8 +699,20 @@ void sample(const float* logits, std::int32_t T, std::int32_t token_domain,
             std::int32_t* out, void* workspace, std::size_t workspace_bytes,
             cudaStream_t stream) {
     if (T == 0) return;
-    launch_sample(logits, T, token_domain, dims::kVocab, config, positions, purpose, out,
+    launch_sample(logits, T, token_domain, dims::kVocab, config, nullptr, positions, purpose, out,
                   DraftArgs{}, workspace, workspace_bytes, stream, "sample");
+}
+
+void sample_batched(const float* logits, std::int32_t B, std::int32_t token_domain,
+                    const SamplingConfig* configs, const std::int32_t* slot_ids,
+                    const std::int32_t* positions, std::int32_t purpose, std::int32_t* out,
+                    void* workspace, std::size_t workspace_bytes, cudaStream_t stream) {
+    if (B == 0) return;
+    if (!slot_ids) {
+        throw std::invalid_argument("sample_batched: slot_ids must be non-null");
+    }
+    launch_sample(logits, B, token_domain, dims::kVocab, configs, slot_ids, positions, purpose, out,
+                  DraftArgs{}, workspace, workspace_bytes, stream, "sample_batched");
 }
 
 void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_domain,
@@ -722,7 +735,8 @@ void sample_drafts(const float* logits, std::int32_t rows, std::int32_t token_do
     draft.draw = draw;
     draft.dist = dist;
     draft.count_tokens = 0;
-    launch_sample(logits, rows, token_domain, row_stride, config, positions, kSamplePurposeDraft,
+    launch_sample(logits, rows, token_domain, row_stride, config, nullptr, positions,
+                  kSamplePurposeDraft,
                   out, draft, workspace, workspace_bytes, stream, "sample_drafts");
 }
 
