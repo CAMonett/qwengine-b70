@@ -293,8 +293,8 @@ void ple_mix_batched(float* X, const __nv_bfloat16* K, const __nv_bfloat16* V,
                      const std::int32_t* slot_ids, __nv_bfloat16* c_record, std::int32_t B,
                      void* workspace, std::size_t workspace_bytes, cudaStream_t stream) {
     if (B == 0) return;
-    if (B < 0 || B > dims::kMaxStepTokens) {
-        throw std::invalid_argument("ple_mix_batched: B must be in [0, kMaxStepTokens]");
+    if (B < 0 || B > dims::kMaxParallel) {
+        throw std::invalid_argument("ple_mix_batched: B must be in [0, kMaxParallel]");
     }
     if (!slot_ids) {
         throw std::invalid_argument("ple_mix_batched: slot_ids must be non-null");

@@ -411,6 +411,7 @@ void Engine::Impl::start_runtime() {
     ro.model_dir             = options.model_dir;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
     ro.dflash_use_draft_head = options.dflash_use_draft_head;
+    ro.dflash_hops           = static_cast<std::int32_t>(options.dflash_hops);
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     switch (options.kv_cache) {
@@ -441,8 +442,10 @@ void Engine::Impl::start_runtime() {
     }
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
-    const int source_cap = dflash ? engine::SpeculationController::kMaxDflashDrafts
-                                  : engine::SpeculationController::kMaxMtpDrafts;
+    const int source_cap =
+        dflash ? (static_cast<int>(options.dflash_hops) *
+                  engine::SpeculationController::kMaxDflashHopDrafts)
+               : engine::SpeculationController::kMaxMtpDrafts;
     const int max_mtp = options.speculative.max_mtp_drafts == 0
                             ? source_cap
                             : static_cast<int>(std::min<std::uint32_t>(
@@ -1106,7 +1109,7 @@ void Engine::Impl::step_decode_batched(std::vector<ActiveSlot*>& ready) {
     const std::int32_t capacity = rt_->options().max_context;
     std::vector<ActiveSlot*> batch_slots;
     batch_slots.reserve(ready.size());
-    std::array<model::BatchedSlotInput, model::kStepMaxTokens> inputs{};
+    std::array<model::BatchedSlotInput, model::kStepMaxParallel> inputs{};
 
     for (ActiveSlot* sp : ready) {
         ActiveSlot& s                       = *sp;

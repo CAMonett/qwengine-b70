@@ -44,6 +44,7 @@ struct RuntimeOptions {
     bool vision                      = true;
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head       = true;
+    int32_t dflash_hops              = 1;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
     int tp_size                      = 1;
@@ -208,10 +209,10 @@ private:
     MappedHostBuffer ple_buf_;
     std::unique_ptr<PinnedHostBuffer> input_staging_;
     std::array<std::unique_ptr<Forward>, 2> forward_{};
-    std::array<io::NgramHistory, dims::kMaxStepTokens> history_{};
-    std::array<int32_t, dims::kMaxStepTokens> position_{};
-    std::array<int32_t, dims::kMaxStepTokens> mrope_delta_{};
-    std::array<int32_t, dims::kMaxStepTokens> last_rows_{};
+    std::array<io::NgramHistory, dims::kMaxParallel> history_{};
+    std::array<int32_t, dims::kMaxParallel> position_{};
+    std::array<int32_t, dims::kMaxParallel> mrope_delta_{};
+    std::array<int32_t, dims::kMaxParallel> last_rows_{};
     bool paged_mode_ = false;
     uint32_t seq_    = 0;
 

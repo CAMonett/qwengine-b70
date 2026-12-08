@@ -683,7 +683,8 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                  const int32_t* add_count_dev, const uint32_t* seq_dev,
                                  const k::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                                  k::DraftDistribution* dists_out, bool use_draft_head,
-                                 cudaStream_t s, const int32_t* single_slot) {
+                                 cudaStream_t s, const int32_t* single_slot,
+                                 int32_t hop_offset) {
     if (!ctx_.dflash || !ctx_.dflash->loaded()) {
         throw std::logic_error("dflash_draft_block: DFlash2 is not loaded");
     }
@@ -694,9 +695,12 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     constexpr int32_t B     = k::kDflashBlockSize;
     constexpr int32_t S     = k::kDflashDraftSlots;
 
+    // Hop 0 computes ws.dflash_frontier = pos0 + add_count; chained hops (hop_offset > 0) keep
+    // ws.dflash_frontier pointing at the materialized target context boundary.
     k::dflash_embed_block(ctx_.weights->embedding().device, anchor_dev, cfg.mask_token_id,
                           df.layer(0).input_layernorm, B, cfg.rms_norm_eps, ws.dflash_x,
-                          ws.dflash_n, pos0_dev, add_count_dev, ws.dflash_frontier, s);
+                          ws.dflash_n, pos0_dev, add_count_dev,
+                          hop_offset == 0 ? ws.dflash_frontier : nullptr, s);
 
     const std::size_t slot_stride = single_slot ? st.dflash_slot_stride_elems() : 0;
     for (int32_t l = 0; l < k::kDflashLayers; ++l) {
@@ -707,11 +711,12 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
                                ws.dflash_conv_in, s);
         dense(ws.dflash_conv_in, B, L.qkv_proj, k::linear_store_bf16(ws.dflash_qkv), s);
         k::dflash_qk_norm_rope(ws.dflash_qkv, L.q_norm, L.k_norm, ws.dflash_frontier, B,
-                               cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s);
+                               cfg.rms_norm_eps, ws.dflash_q, ws.dflash_k, ws.dflash_v, s,
+                               hop_offset);
         k::dflash_swa_attention(ws.dflash_q, ws.dflash_k, ws.dflash_v, st.dflash_k_ring(l, 0),
                                 st.dflash_v_ring(l, 0), ws.dflash_frontier, B, cfg.sliding_window,
                                 k::kDflashRingCapacity, cfg.is_causal, ws.dflash_attn_out,
-                                ws.dflash_attn_ws, s, single_slot, slot_stride);
+                                ws.dflash_attn_ws, s, single_slot, slot_stride, hop_offset);
         dense(ws.dflash_attn_out, B, L.o_proj, k::linear_store_bf16(ws.dflash_sub_out), s);
         k::dflash_conv_finish_add_rmsnorm(ws.dflash_sub_out, ws.dflash_conv_proj,
                                           L.attention_conv.base_kernel, ws.dflash_x,
@@ -790,7 +795,7 @@ void Forward::dflash_draft_block(const int32_t* anchor_dev, const int32_t* pos0_
     k::dflash_select_candidates(ws.dflash_topk_vals, ws.dflash_topk_ids, ws.dflash_g,
                                 df.selector().predecessor_codebook,
                                 df.selector().successor_codebook, anchor_dev, ws.dflash_frontier,
-                                seq_dev, sampling_cfg, S, drafts_out, dists_out, s);
+                                seq_dev, sampling_cfg, S, drafts_out, dists_out, s, hop_offset);
 }
 
 }  // namespace qwengine::model

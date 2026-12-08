@@ -80,28 +80,48 @@ void test_reasoning_effort_and_cli() {
     }
 
     EngineOptions opts;
-    const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192"};
+    const char* argv[] = {"--model-dir", "/tmp/fake", "--prefill-chunk", "512", "--ctx", "8192",
+                          "--dflash-hops", "2"};
     int i = 0;
-    while (i < 6) {
+    while (i < 8) {
         std::string_view arg = argv[i++];
         auto val = [&](const char*) { return argv[i++]; };
         require(serve::parse_engine_flag(arg, val, opts), "parse_engine_flag");
     }
     serve::validate_engine_options(opts);
-    require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192,
+    require(opts.model_dir == "/tmp/fake" && opts.prefill_chunk == 512 && opts.max_context == 8192 &&
+                opts.dflash_hops == 2,
             "parsed EngineOptions");
     std::cout << "  reasoning_effort & cli_common ok\n";
 }
 
 void test_speculation_controller() {
-    static_assert(engine::SpeculationController::kMaxWidth == 8);
-    static_assert(engine::SpeculationController::kMaxLookupDrafts == 7);
+    static_assert(engine::SpeculationController::kMaxWidth == 16);
+    static_assert(engine::SpeculationController::kMaxLookupDrafts == 15);
+    static_assert(engine::SpeculationController::kMaxDflashDrafts == 14);
     engine::SpeculationController ctrl(engine::SpeculationMode::Auto);
     ctrl.record_step(1, 0.0040, 0.0);
     ctrl.record_step(4, 0.0045, 0.0);
     auto d = ctrl.decide(3, 7, 0.2f);
-    require(d.width() >= 1 && d.width() <= 8, "speculation width within 1..8");
+    require(d.width() >= 1 && d.width() <= 16, "speculation width within 1..16");
     require(d.source == engine::SpecSource::Mtp, "expected MTP when lookup prob is low");
+
+    // High-confidence 15-token prompt lookup should pick T > 8 (up to T=16).
+    engine::SpeculationController ctrl_wide(engine::SpeculationMode::Auto, 7, 15);
+    ctrl_wide.record_step(1, 0.0110, 0.0);
+    ctrl_wide.record_step(8, 0.0135, 0.0);
+    ctrl_wide.record_step(16, 0.0155, 0.0);
+    auto d_wide = ctrl_wide.decide(7, 15, 0.96f, 8);
+    require(d_wide.source == engine::SpecSource::Lookup && d_wide.k > 7 && d_wide.width() <= 16,
+            "expected wide lookup (T=9..16) when lookup prob is high");
+
+    // 2-hop DFlash2 (14 drafts) should evaluate both k=7 and k=14.
+    engine::SpeculationController ctrl_df2(engine::SpeculationMode::Auto, 14, 15);
+    ctrl_df2.record_step(8, 0.0135, 0.0);
+    ctrl_df2.record_step(15, 0.0150, 0.0);
+    auto d_df2 = ctrl_df2.decide(14, 0, 0.0f);
+    require(d_df2.source == engine::SpecSource::Mtp && (d_df2.k == 7 || d_df2.k == 14),
+            "expected 1-hop or 2-hop DFlash2 decision");
     std::cout << "  speculation_controller ok\n";
 }
 

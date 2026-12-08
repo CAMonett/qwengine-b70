@@ -40,12 +40,12 @@ struct Nvfp4Experts {
 };
 
 // ------------------------------------------------------------------------------------- decode
-// Decode/verify (1 <= M <= 8, CUDA-graph capturable, deterministic, PDL-capable).
+// Decode/verify (1 <= M <= 16, CUDA-graph capturable, deterministic, PDL-capable).
 
 struct MoeDecodeWorkspace {
-    std::int32_t* idx        = nullptr;  // [8][8]
-    float* wts               = nullptr;  // [8][8]
-    __nv_bfloat16* act       = nullptr;  // [8][8][512]
+    std::int32_t* idx        = nullptr;  // [16][8]
+    float* wts               = nullptr;  // [16][8]
+    __nv_bfloat16* act       = nullptr;  // [16][8][512]
     std::uint32_t* route_done = nullptr; // [1] atomic counter (zeroed once, auto-reset by kernel)
 };
 
@@ -57,7 +57,7 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
                       std::int32_t* idx, float* wts, cudaStream_t stream);
 
 #if defined(QWENGINE_SYCL)
-// Fused BF16 router GEMV ([257, 2048]) + softmax top-8 routing for decode/verify (1 <= M <= 8).
+// Fused BF16 router GEMV ([257, 2048]) + softmax top-8 routing for decode/verify (1 <= M <= 16).
 // Writes full router_logits [M][257] (including shared expert gate logit at col 256), idx [M][8],
 // and wts [M][8] in a single kernel launch. `done_counter` must start at 0 and is auto-reset to 0
 // by the last finishing workgroup (SYCL-graph safe).

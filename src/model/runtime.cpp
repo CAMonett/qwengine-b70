@@ -37,8 +37,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     if (options_.tp_size != 1 && options_.tp_size != 2) {
         throw std::invalid_argument("tp_size must be 1 or 2");
     }
-    if (options_.max_parallel < 1 || options_.max_parallel > dims::kMaxStepTokens) {
+    if (options_.max_parallel < 1 || options_.max_parallel > dims::kMaxParallel) {
         throw std::invalid_argument("max_parallel must be in [1, 8]");
+    }
+    if (options_.dflash_hops < 1 || options_.dflash_hops > 2) {
+        throw std::invalid_argument("dflash_hops must be 1 or 2");
     }
     if (options_.prefill_chunk < dims::kMaxStepTokens ||
         options_.prefill_chunk % dims::kMaxStepTokens != 0) {

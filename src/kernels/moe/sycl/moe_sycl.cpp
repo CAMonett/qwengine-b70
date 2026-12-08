@@ -28,9 +28,9 @@ constexpr int kH = dims::kHidden;            // 2048
 constexpr int kI = dims::kExpertInter;       // 512
 constexpr int kE = dims::kExperts;           // 256
 constexpr int kTopK = dims::kTopK;           // 8
-constexpr int kMaxM = dims::kMaxStepTokens;  // 8
+constexpr int kMaxM = dims::kMaxStepTokens;  // 16
 
-static_assert(kH == 2048 && kI == 512 && kE == 256 && kTopK == 8 && kMaxM == 8);
+static_assert(kH == 2048 && kI == 512 && kE == 256 && kTopK == 8 && kMaxM == 16);
 
 void require(bool ok, const char* what) {
     if (!ok) throw std::invalid_argument(std::string("moe: ") + what);
@@ -230,6 +230,113 @@ void launch_moe_router_route_decode(sycl::queue& q, const __nv_bfloat16* x,
     });
 }
 
+// Wide (M = 9..16) fused BF16 router GEMV + last-WG 32-bit parallel softmax/top-8 routing.
+// Processes tokens in two 8-token tiles (t0 = 0, 8) to keep GRF pressure identical to TM=8
+// (zero register spills) while still routing all M <= 16 tokens in parallel across SG 0..M-1.
+void launch_moe_router_route_decode_wide(sycl::queue& q, const __nv_bfloat16* x,
+                                         const __nv_bfloat16* router_w, std::int32_t M,
+                                         float* router_logits, std::int32_t* idx, float* wts,
+                                         std::uint32_t* done_counter) {
+    constexpr int kRld       = dims::kRouterRows;  // 257
+    constexpr int kKSplit    = 8;
+    constexpr int kRowsPerWg = 4;
+    constexpr int kSgsPerWg  = kRowsPerWg * kKSplit;  // 32 (>= 16)
+    constexpr int kWgSize    = kSgsPerWg * 16;        // 512
+    constexpr int kWgs       = (kRld + kRowsPerWg - 1) / kRowsPerWg;  // 65
+    constexpr int kStepK     = kKSplit * 128;         // 1024
+    constexpr int kTileM     = 8;
+
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> smem(kRowsPerWg * kKSplit * kTileM, cgh);
+        sycl::local_accessor<int, 1> is_last(1, cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(static_cast<std::size_t>(kWgs) * kWgSize, kWgSize),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg             = it.get_sub_group();
+                const int lane      = static_cast<int>(sg.get_local_linear_id());
+                const int sg_id     = static_cast<int>(sg.get_group_linear_id());
+                const int local_row = sg_id / kKSplit;
+                const int ks        = sg_id - local_row * kKSplit;
+                const int row =
+                    static_cast<int>(it.get_group_linear_id()) * kRowsPerWg + local_row;
+
+                for (int t0 = 0; t0 < M; t0 += kTileM) {
+                    const int cnt = (M - t0 < kTileM) ? (M - t0) : kTileM;
+                    float acc[kTileM];
+#pragma unroll
+                    for (int u = 0; u < kTileM; ++u) acc[u] = 0.0f;
+
+                    if (row < kRld) {
+                        const __nv_bfloat16* wr = router_w + static_cast<std::size_t>(row) * kH;
+                        for (int c = ks * 128 + lane * 8; c < kH; c += kStepK) {
+                            const auto wb = *reinterpret_cast<const sycl::uint4*>(wr + c);
+                            float wf[8];
+                            bf16x2_u32_to_f32(wb.x(), wf[0], wf[1]);
+                            bf16x2_u32_to_f32(wb.y(), wf[2], wf[3]);
+                            bf16x2_u32_to_f32(wb.z(), wf[4], wf[5]);
+                            bf16x2_u32_to_f32(wb.w(), wf[6], wf[7]);
+                            for (int u = 0; u < cnt; ++u) {
+                                const auto xv = *reinterpret_cast<const sycl::uint4*>(
+                                    x + static_cast<std::size_t>(t0 + u) * kH + c);
+                                float x0, x1, x2, x3, x4, x5, x6, x7;
+                                bf16x2_u32_to_f32(xv.x(), x0, x1);
+                                bf16x2_u32_to_f32(xv.y(), x2, x3);
+                                bf16x2_u32_to_f32(xv.z(), x4, x5);
+                                bf16x2_u32_to_f32(xv.w(), x6, x7);
+                                acc[u] = sycl::fma(wf[0], x0, acc[u]);
+                                acc[u] = sycl::fma(wf[1], x1, acc[u]);
+                                acc[u] = sycl::fma(wf[2], x2, acc[u]);
+                                acc[u] = sycl::fma(wf[3], x3, acc[u]);
+                                acc[u] = sycl::fma(wf[4], x4, acc[u]);
+                                acc[u] = sycl::fma(wf[5], x5, acc[u]);
+                                acc[u] = sycl::fma(wf[6], x6, acc[u]);
+                                acc[u] = sycl::fma(wf[7], x7, acc[u]);
+                            }
+                        }
+                        for (int u = 0; u < cnt; ++u) acc[u] = sg16_sum(sg, acc[u]);
+                        if (lane == 0) {
+                            const int base = (local_row * kKSplit + ks) * kTileM;
+                            for (int u = 0; u < cnt; ++u) smem[base + u] = acc[u];
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (row < kRld && ks == 0 && lane == 0) {
+                        for (int u = 0; u < cnt; ++u) {
+                            float s = 0.0f;
+#pragma unroll
+                            for (int kp = 0; kp < kKSplit; ++kp) {
+                                s += smem[(local_row * kKSplit + kp) * kTileM + u];
+                            }
+                            router_logits[static_cast<std::size_t>(t0 + u) * kRld + row] = s;
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                }
+
+                if (it.get_local_linear_id() == 0) {
+                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+                    sycl::atomic_ref<std::uint32_t, sycl::memory_order::acq_rel,
+                                     sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>
+                        ref(*done_counter);
+                    const std::uint32_t prev = ref.fetch_add(1u);
+                    const int last           = (prev == static_cast<std::uint32_t>(kWgs - 1)) ? 1 : 0;
+                    if (last) ref.store(0u, sycl::memory_order::relaxed);
+                    is_last[0] = last;
+                }
+                sycl::group_barrier(it.get_group());
+                if (is_last[0]) {
+                    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+                    if (sg_id < M) {
+                        route_one_token_fast32(
+                            sg, lane, router_logits + static_cast<std::size_t>(sg_id) * kRld,
+                            sg_id, idx, wts);
+                    }
+                }
+            });
+    });
+}
+
 // Compute the 64-bit slot bitmask matching expert `e` across `n_slots` (<= 64) using 1 SG16 bit_or reduce.
 inline std::uint64_t sg16_expert_slot_mask(sycl::sub_group sg, int lane, int e,
                                            const std::int32_t* idx, int n_slots) noexcept {
@@ -242,6 +349,27 @@ inline std::uint64_t sg16_expert_slot_mask(sycl::sub_group sg, int lane, int e,
         }
     }
     return sycl::reduce_over_group(sg, m, sycl::bit_or<std::uint64_t>{});
+}
+
+// Compute the 128-bit slot bitmask matching expert `e` across `n_slots` (<= 128) using 2 SG16 bit_or reduces.
+inline void sg16_expert_slot_mask_128(sycl::sub_group sg, int lane, int e,
+                                      const std::int32_t* idx, int n_slots,
+                                      std::uint64_t& mask_lo, std::uint64_t& mask_hi) noexcept {
+    std::uint64_t m_lo = 0ull;
+    std::uint64_t m_hi = 0ull;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int s0 = lane + k * 16;
+        if (s0 < n_slots && idx[s0] == e) {
+            m_lo |= (1ull << s0);
+        }
+        const int s1 = 64 + s0;
+        if (s1 < n_slots && idx[s1] == e) {
+            m_hi |= (1ull << s0);
+        }
+    }
+    mask_lo = sycl::reduce_over_group(sg, m_lo, sycl::bit_or<std::uint64_t>{});
+    mask_hi = sycl::reduce_over_group(sg, m_hi, sycl::bit_or<std::uint64_t>{});
 }
 
 // Dot 8 NVFP4 weights (uint32_t = 4 bytes = 8 nibbles) with 8 BF16 activations (uint4),
@@ -706,7 +834,7 @@ void launch_moe_up_decode(sycl::queue& q, const __nv_bfloat16* x, std::int32_t M
                         const float g = (sg16_sum(sg, age) + sg16_sum(sg, ago)) * g_sc;
                         const float u = (sg16_sum(sg, aue) + sg16_sum(sg, auo)) * u_sc;
                         if (lane == 0) sh_out[ch] = __float2bfloat16_rn(silu_f(g) * u);
-                    } else {
+                    } else if constexpr (MaxM <= 8) {
                         float ag[MaxM], au[MaxM];
 #pragma unroll
                         for (int t = 0; t < MaxM; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
@@ -745,6 +873,50 @@ void launch_moe_up_decode(sycl::queue& q, const __nv_bfloat16* x, std::int32_t M
                                     __float2bfloat16_rn(silu_f(gv) * uv);
                             }
                         }
+                    } else {
+                        // Wide (M = 9..16) paired 8-token tile keeps GRF identical to MaxM=8 (0 spills).
+                        constexpr int kTile = 8;
+                        for (int t0 = 0; t0 < M; t0 += kTile) {
+                            const int cnt = (M - t0 < kTile) ? (M - t0) : kTile;
+                            float ag[kTile], au[kTile];
+#pragma unroll
+                            for (int u = 0; u < kTile; ++u) { ag[u] = 0.0f; au[u] = 0.0f; }
+                            for (int c = lane * 16; c < kK; c += 256) {
+                                const auto wcg = *reinterpret_cast<const sycl::uint4*>(wg_r + c);
+                                const auto wcu = *reinterpret_cast<const sycl::uint4*>(wu_r + c);
+                                const std::uint32_t gw[4] = {wcg.x(), wcg.y(), wcg.z(), wcg.w()};
+                                const std::uint32_t uw[4] = {wcu.x(), wcu.y(), wcu.z(), wcu.w()};
+#pragma unroll
+                                for (int g = 0; g < 4; ++g) {
+                                    const sycl::half2 gh0 = e4m3x2_to_half2(static_cast<std::uint16_t>(gw[g] & 0xFFFFu));
+                                    const sycl::half2 gh1 = e4m3x2_to_half2(static_cast<std::uint16_t>(gw[g] >> 16));
+                                    const sycl::half2 uh0 = e4m3x2_to_half2(static_cast<std::uint16_t>(uw[g] & 0xFFFFu));
+                                    const sycl::half2 uh1 = e4m3x2_to_half2(static_cast<std::uint16_t>(uw[g] >> 16));
+                                    const float g0 = static_cast<float>(gh0.x()), g1 = static_cast<float>(gh0.y());
+                                    const float g2 = static_cast<float>(gh1.x()), g3 = static_cast<float>(gh1.y());
+                                    const float u0 = static_cast<float>(uh0.x()), u1 = static_cast<float>(uh0.y());
+                                    const float u2 = static_cast<float>(uh1.x()), u3 = static_cast<float>(uh1.y());
+                                    const int cg = c + g * 4;
+                                    for (int u = 0; u < cnt; ++u) {
+                                        const auto xv = *reinterpret_cast<const sycl::uint2*>(
+                                            x + static_cast<std::size_t>(t0 + u) * kK + cg);
+                                        float x0, x1, x2, x3;
+                                        bf16x2_u32_to_f32(xv.x(), x0, x1);
+                                        bf16x2_u32_to_f32(xv.y(), x2, x3);
+                                        ag[u] = sycl::fma(g0, x0, sycl::fma(g1, x1, sycl::fma(g2, x2, sycl::fma(g3, x3, ag[u]))));
+                                        au[u] = sycl::fma(u0, x0, sycl::fma(u1, x1, sycl::fma(u2, x2, sycl::fma(u3, x3, au[u]))));
+                                    }
+                                }
+                            }
+                            for (int u = 0; u < cnt; ++u) {
+                                const float gv = sg16_sum(sg, ag[u]) * g_sc;
+                                const float uv = sg16_sum(sg, au[u]) * u_sc;
+                                if (lane == 0) {
+                                    sh_out[static_cast<std::size_t>(t0 + u) * Inter + ch] =
+                                        __float2bfloat16_rn(silu_f(gv) * uv);
+                                }
+                            }
+                        }
                     }
                     return;
                 }
@@ -780,71 +952,158 @@ void launch_moe_up_decode(sycl::queue& q, const __nv_bfloat16* x, std::int32_t M
                 return;
             }
 
-            // Deduplicate via 1 SG16 bit_or reduction: only the lowest matching slot executes.
-            const std::uint64_t mask = sg16_expert_slot_mask(sg, lane, e, idx, n_slots);
-            if (static_cast<int>(sycl::ctz(mask)) != slot) return;
+            if constexpr (MaxM <= 8) {
+                // Deduplicate via 1 SG16 bit_or reduction: only the lowest matching slot executes.
+                const std::uint64_t mask = sg16_expert_slot_mask(sg, lane, e, idx, n_slots);
+                if (static_cast<int>(sycl::ctz(mask)) != slot) return;
 
-            int match_tok[MaxM];
-            int match_slot[MaxM];
-            int n_match = 0;
-            std::uint64_t rem = mask;
-            while (rem != 0ull) {
-                const int s = static_cast<int>(sycl::ctz(rem));
-                rem &= rem - 1ull;
-                if (n_match < MaxM) {
-                    match_tok[n_match] = s / kTopK;
-                    match_slot[n_match] = s;
-                    ++n_match;
+                int match_tok[MaxM];
+                int match_slot[MaxM];
+                int n_match = 0;
+                std::uint64_t rem = mask;
+                while (rem != 0ull) {
+                    const int s = static_cast<int>(sycl::ctz(rem));
+                    rem &= rem - 1ull;
+                    if (n_match < MaxM) {
+                        match_tok[n_match] = s / kTopK;
+                        match_slot[n_match] = s;
+                        ++n_match;
+                    }
                 }
-            }
 
-            const float gfac = gfac_ptr[e];
-            const float ufac = ufac_ptr[e];
+                const float gfac = gfac_ptr[e];
+                const float ufac = ufac_ptr[e];
 
-            if (n_match == 1) {
-                const __nv_bfloat16* xrow = x + static_cast<std::size_t>(match_tok[0]) * kK;
-                float ag = 0.0f;
-                float au = 0.0f;
+                if (n_match == 1) {
+                    const __nv_bfloat16* xrow = x + static_cast<std::size_t>(match_tok[0]) * kK;
+                    float ag = 0.0f;
+                    float au = 0.0f;
 #pragma unroll
+                    for (int p = lane; p < kP32; p += 16) {
+                        const auto wcg = *reinterpret_cast<const sycl::uint4*>(wg_row + p * 16);
+                        const auto wcu = *reinterpret_cast<const sycl::uint4*>(wu_row + p * 16);
+                        const std::uint16_t scg = *reinterpret_cast<const std::uint16_t*>(sg_row + p * 2);
+                        const std::uint16_t scu = *reinterpret_cast<const std::uint16_t*>(su_row + p * 2);
+                        dot32_nvfp4_gate_up_1tok(wcg, scg, wcu, scu, xrow + p * 32, ag, au);
+                    }
+                    const float g = sg16_sum(sg, ag) * gfac;
+                    const float up = sg16_sum(sg, au) * ufac;
+                    if (lane == 0) {
+                        out[static_cast<std::size_t>(match_slot[0]) * Inter + ch] =
+                            __float2bfloat16_rn(silu_f(g) * up);
+                    }
+                    return;
+                }
+
+                float acc_g[MaxM];
+                float acc_u[MaxM];
+#pragma unroll
+                for (int u = 0; u < MaxM; ++u) {
+                    acc_g[u] = 0.0f;
+                    acc_u[u] = 0.0f;
+                }
+
                 for (int p = lane; p < kP32; p += 16) {
                     const auto wcg = *reinterpret_cast<const sycl::uint4*>(wg_row + p * 16);
                     const auto wcu = *reinterpret_cast<const sycl::uint4*>(wu_row + p * 16);
                     const std::uint16_t scg = *reinterpret_cast<const std::uint16_t*>(sg_row + p * 2);
                     const std::uint16_t scu = *reinterpret_cast<const std::uint16_t*>(su_row + p * 2);
-                    dot32_nvfp4_gate_up_1tok(wcg, scg, wcu, scu, xrow + p * 32, ag, au);
+                    dot32_nvfp4_gate_up_mtok<MaxM>(wcg, scg, wcu, scu, x, kK, p * 32, match_tok,
+                                                   n_match, acc_g, acc_u);
                 }
-                const float g = sg16_sum(sg, ag) * gfac;
-                const float up = sg16_sum(sg, au) * ufac;
-                if (lane == 0) {
-                    out[static_cast<std::size_t>(match_slot[0]) * Inter + ch] =
-                        __float2bfloat16_rn(silu_f(g) * up);
-                }
-                return;
-            }
 
-            float acc_g[MaxM];
-            float acc_u[MaxM];
+                for (int u = 0; u < n_match; ++u) {
+                    const float g = sg16_sum(sg, acc_g[u]) * gfac;
+                    const float up = sg16_sum(sg, acc_u[u]) * ufac;
+                    if (lane == 0) {
+                        out[static_cast<std::size_t>(match_slot[u]) * Inter + ch] =
+                            __float2bfloat16_rn(silu_f(g) * up);
+                    }
+                }
+            } else {
+                // Wide (M = 9..16) 128-bit slot dedup + paired 8-token chunked accumulation (0 spills).
+                std::uint64_t mask_lo = 0ull, mask_hi = 0ull;
+                sg16_expert_slot_mask_128(sg, lane, e, idx, n_slots, mask_lo, mask_hi);
+                const int first_slot = (mask_lo != 0ull) ? static_cast<int>(sycl::ctz(mask_lo))
+                                                         : (64 + static_cast<int>(sycl::ctz(mask_hi)));
+                if (first_slot != slot) return;
+
+                int match_tok[MaxM];
+                int match_slot[MaxM];
+                int n_match = 0;
+                std::uint64_t rem = mask_lo;
+                while (rem != 0ull) {
+                    const int s = static_cast<int>(sycl::ctz(rem));
+                    rem &= rem - 1ull;
+                    if (n_match < MaxM) {
+                        match_tok[n_match] = s / kTopK;
+                        match_slot[n_match] = s;
+                        ++n_match;
+                    }
+                }
+                rem = mask_hi;
+                while (rem != 0ull) {
+                    const int s = 64 + static_cast<int>(sycl::ctz(rem));
+                    rem &= rem - 1ull;
+                    if (n_match < MaxM) {
+                        match_tok[n_match] = s / kTopK;
+                        match_slot[n_match] = s;
+                        ++n_match;
+                    }
+                }
+
+                const float gfac = gfac_ptr[e];
+                const float ufac = ufac_ptr[e];
+
+                if (n_match == 1) {
+                    const __nv_bfloat16* xrow = x + static_cast<std::size_t>(match_tok[0]) * kK;
+                    float ag = 0.0f;
+                    float au = 0.0f;
 #pragma unroll
-            for (int u = 0; u < MaxM; ++u) {
-                acc_g[u] = 0.0f;
-                acc_u[u] = 0.0f;
-            }
+                    for (int p = lane; p < kP32; p += 16) {
+                        const auto wcg = *reinterpret_cast<const sycl::uint4*>(wg_row + p * 16);
+                        const auto wcu = *reinterpret_cast<const sycl::uint4*>(wu_row + p * 16);
+                        const std::uint16_t scg = *reinterpret_cast<const std::uint16_t*>(sg_row + p * 2);
+                        const std::uint16_t scu = *reinterpret_cast<const std::uint16_t*>(su_row + p * 2);
+                        dot32_nvfp4_gate_up_1tok(wcg, scg, wcu, scu, xrow + p * 32, ag, au);
+                    }
+                    const float g = sg16_sum(sg, ag) * gfac;
+                    const float up = sg16_sum(sg, au) * ufac;
+                    if (lane == 0) {
+                        out[static_cast<std::size_t>(match_slot[0]) * Inter + ch] =
+                            __float2bfloat16_rn(silu_f(g) * up);
+                    }
+                    return;
+                }
 
-            for (int p = lane; p < kP32; p += 16) {
-                const auto wcg = *reinterpret_cast<const sycl::uint4*>(wg_row + p * 16);
-                const auto wcu = *reinterpret_cast<const sycl::uint4*>(wu_row + p * 16);
-                const std::uint16_t scg = *reinterpret_cast<const std::uint16_t*>(sg_row + p * 2);
-                const std::uint16_t scu = *reinterpret_cast<const std::uint16_t*>(su_row + p * 2);
-                dot32_nvfp4_gate_up_mtok<MaxM>(wcg, scg, wcu, scu, x, kK, p * 32, match_tok,
-                                               n_match, acc_g, acc_u);
-            }
-
-            for (int u = 0; u < n_match; ++u) {
-                const float g = sg16_sum(sg, acc_g[u]) * gfac;
-                const float up = sg16_sum(sg, acc_u[u]) * ufac;
-                if (lane == 0) {
-                    out[static_cast<std::size_t>(match_slot[u]) * Inter + ch] =
-                        __float2bfloat16_rn(silu_f(g) * up);
+                constexpr int kChunk = 8;
+                for (int u0 = 0; u0 < n_match; u0 += kChunk) {
+                    const int cnt = (n_match - u0 < kChunk) ? (n_match - u0) : kChunk;
+                    int c_tok[kChunk];
+                    float acc_g[kChunk];
+                    float acc_u[kChunk];
+#pragma unroll
+                    for (int u = 0; u < kChunk; ++u) {
+                        c_tok[u] = (u < cnt) ? match_tok[u0 + u] : 0;
+                        acc_g[u] = 0.0f;
+                        acc_u[u] = 0.0f;
+                    }
+                    for (int p = lane; p < kP32; p += 16) {
+                        const auto wcg = *reinterpret_cast<const sycl::uint4*>(wg_row + p * 16);
+                        const auto wcu = *reinterpret_cast<const sycl::uint4*>(wu_row + p * 16);
+                        const std::uint16_t scg = *reinterpret_cast<const std::uint16_t*>(sg_row + p * 2);
+                        const std::uint16_t scu = *reinterpret_cast<const std::uint16_t*>(su_row + p * 2);
+                        dot32_nvfp4_gate_up_mtok<kChunk>(wcg, scg, wcu, scu, x, kK, p * 32, c_tok,
+                                                         cnt, acc_g, acc_u);
+                    }
+                    for (int u = 0; u < cnt; ++u) {
+                        const float g = sg16_sum(sg, acc_g[u]) * gfac;
+                        const float up = sg16_sum(sg, acc_u[u]) * ufac;
+                        if (lane == 0) {
+                            out[static_cast<std::size_t>(match_slot[u0 + u]) * Inter + ch] =
+                                __float2bfloat16_rn(silu_f(g) * up);
+                        }
+                    }
                 }
             }
         });
@@ -979,14 +1238,276 @@ void launch_moe_down_decode(sycl::queue& q, const __nv_bfloat16* act, std::int32
         return;
     }
 
-    // M = 2..8 fast path: 16 channels/WG (128 WGs x 256 threads = 16 SG16s/WG, ExpPar=1).
-    // - O(1) parallel 64-thread dedup via SLM + popcount (no serial while-loop!)
+    // M = 2..16 fast path: 16 channels/WG (128 WGs x 256 threads = 16 SG16s/WG, ExpPar=1).
+    // - O(1) parallel 64-thread (MaxM<=8) or 128-thread (MaxM=16) dedup via SLM + popcount
     // - Zero-spill 1-slot / 2-slot / 3+-slot NVFP4 dot products (exact 1-tok FMA order)
-    // - Subgroup-private ybuf slice -> no final workgroup barrier before combine!
+    // - Subgroup-private ybuf slice -> no final workgroup barrier before combine (SG16 covers M<=16!)
     constexpr int kChPerWg = 16;
     constexpr int kWg      = kChPerWg * 16;  // 256 threads
     constexpr int kYStride = MaxM * kTopK + (FuseShared ? MaxM : 0);
     const int n_slots = M * kTopK;
+
+    if constexpr (MaxM > 8) {
+        q.submit([&](sycl::handler& cgh) {
+            sycl::local_accessor<int, 1> s_idx(MaxM * kTopK, cgh);
+            sycl::local_accessor<int, 1> uexp(MaxM * kTopK, cgh);
+            sycl::local_accessor<std::uint64_t, 1> umask_lo(MaxM * kTopK, cgh);
+            sycl::local_accessor<std::uint64_t, 1> umask_hi(MaxM * kTopK, cgh);
+            sycl::local_accessor<int, 1> nuniq(1, cgh);
+            sycl::local_accessor<std::uint64_t, 1> first_bits_lo(4, cgh);
+            sycl::local_accessor<std::uint64_t, 1> first_bits_hi(4, cgh);
+            sycl::local_accessor<float, 1> ybuf(kChPerWg * kYStride, cgh);
+
+            cgh.parallel_for(
+                sycl::nd_range<1>(static_cast<std::size_t>(kR / kChPerWg) * kWg, kWg),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                    const int wg = static_cast<int>(item.get_group_linear_id());
+                    const int tid = static_cast<int>(item.get_local_linear_id());
+                    auto sg = item.get_sub_group();
+                    const int sg_id = static_cast<int>(sg.get_group_linear_id());
+                    const int lane = static_cast<int>(sg.get_local_linear_id());
+
+                    // O(1) parallel dedup across first 128 threads (8 SG16s).
+                    if (tid < n_slots) s_idx[tid] = idx[tid];
+                    if (tid < 4) {
+                        first_bits_lo[tid] = 0ull;
+                        first_bits_hi[tid] = 0ull;
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    std::uint64_t my_lo = 0ull;
+                    std::uint64_t my_hi = 0ull;
+                    bool is_first = false;
+                    int my_e = -1;
+                    if (tid < n_slots) {
+                        my_e = s_idx[tid];
+                        for (int j = 0; j < n_slots; ++j) {
+                            if (s_idx[j] == my_e) {
+                                if (j < 64) {
+                                    my_lo |= (1ull << j);
+                                } else {
+                                    my_hi |= (1ull << (j - 64));
+                                }
+                            }
+                        }
+                        const int first_slot = (my_lo != 0ull)
+                                                   ? static_cast<int>(sycl::ctz(my_lo))
+                                                   : (64 + static_cast<int>(sycl::ctz(my_hi)));
+                        is_first = (first_slot == tid);
+                    }
+                    if (sg_id < 4) {
+                        const std::uint64_t b = is_first ? (1ull << tid) : 0ull;
+                        const std::uint64_t sg_m =
+                            sycl::reduce_over_group(sg, b, sycl::bit_or<std::uint64_t>{});
+                        if (lane == 0) first_bits_lo[sg_id] = sg_m;
+                    } else if (sg_id < 8) {
+                        const std::uint64_t b = is_first ? (1ull << (tid - 64)) : 0ull;
+                        const std::uint64_t sg_m =
+                            sycl::reduce_over_group(sg, b, sycl::bit_or<std::uint64_t>{});
+                        if (lane == 0) first_bits_hi[sg_id - 4] = sg_m;
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    const std::uint64_t all_lo =
+                        first_bits_lo[0] | first_bits_lo[1] | first_bits_lo[2] | first_bits_lo[3];
+                    const std::uint64_t all_hi =
+                        first_bits_hi[0] | first_bits_hi[1] | first_bits_hi[2] | first_bits_hi[3];
+                    if (is_first) {
+                        int u = 0;
+                        if (tid < 64) {
+                            const std::uint64_t below = (tid == 0) ? 0ull : ((1ull << tid) - 1ull);
+                            u = static_cast<int>(sycl::popcount(all_lo & below));
+                        } else {
+                            const int b = tid - 64;
+                            const std::uint64_t below = (b == 0) ? 0ull : ((1ull << b) - 1ull);
+                            u = static_cast<int>(sycl::popcount(all_lo)) +
+                                static_cast<int>(sycl::popcount(all_hi & below));
+                        }
+                        uexp[u] = my_e;
+                        umask_lo[u] = my_lo;
+                        umask_hi[u] = my_hi;
+                    }
+                    if (tid == 0) {
+                        nuniq[0] = static_cast<int>(sycl::popcount(all_lo)) +
+                                   static_cast<int>(sycl::popcount(all_hi));
+                    }
+                    sycl::group_barrier(item.get_group());
+
+                    const int U = nuniq[0];
+                    const int ch = wg * kChPerWg + sg_id;
+                    const int ybase = sg_id * kYStride;
+
+                    for (int u = 0; u < U; ++u) {
+                        const int e = uexp[u];
+                        std::uint64_t rem_lo = umask_lo[u];
+                        std::uint64_t rem_hi = umask_hi[u];
+                        const std::size_t row = static_cast<std::size_t>(e) * kR + ch;
+                        const std::uint8_t* wr = w2 + row * kCB;
+                        const std::uint8_t* sr = w2_scale + row * kSB;
+                        const float wf = w2_fac[e];
+
+                        auto pop_slot = [&]() noexcept -> int {
+                            if (rem_lo != 0ull) {
+                                const int s = static_cast<int>(sycl::ctz(rem_lo));
+                                rem_lo &= rem_lo - 1ull;
+                                return s;
+                            }
+                            const int s = 64 + static_cast<int>(sycl::ctz(rem_hi));
+                            rem_hi &= rem_hi - 1ull;
+                            return s;
+                        };
+
+                        const int s0 = pop_slot();
+                        if ((rem_lo | rem_hi) == 0ull) {
+                            float acc;
+                            if constexpr (kK == 512) {
+                                const auto wc = *reinterpret_cast<const sycl::uint4*>(wr + lane * 16);
+                                const std::uint16_t sc2 =
+                                    *reinterpret_cast<const std::uint16_t*>(sr + lane * 2);
+                                acc = dot32_nvfp4_bf16_1tok(
+                                    wc, sc2, act + static_cast<std::size_t>(s0) * kK + lane * 32);
+                            } else {
+                                const auto wc = *reinterpret_cast<const sycl::uint2*>(wr + lane * 8);
+                                acc = dot16_nvfp4_bf16_1tok(
+                                    wc, sr[lane], act + static_cast<std::size_t>(s0) * kK + lane * 16);
+                            }
+                            const float val = sg16_sum(sg, acc) * wf;
+                            if (lane == 0) ybuf[ybase + s0] = val;
+                            continue;
+                        }
+
+                        const int s1 = pop_slot();
+                        if constexpr (kK == 512) {
+                            const auto wc = *reinterpret_cast<const sycl::uint4*>(wr + lane * 16);
+                            const std::uint16_t sc2 =
+                                *reinterpret_cast<const std::uint16_t*>(sr + lane * 2);
+                            float a0 = 0.0f, a1 = 0.0f;
+                            dot32_nvfp4_bf16_2tok(wc, sc2,
+                                                  act + static_cast<std::size_t>(s0) * kK + lane * 32,
+                                                  act + static_cast<std::size_t>(s1) * kK + lane * 32,
+                                                  a0, a1);
+                            const float v0 = sg16_sum(sg, a0) * wf;
+                            const float v1 = sg16_sum(sg, a1) * wf;
+                            if (lane == 0) {
+                                ybuf[ybase + s0] = v0;
+                                ybuf[ybase + s1] = v1;
+                            }
+                            while ((rem_lo | rem_hi) != 0ull) {
+                                const int sx = pop_slot();
+                                const float ax = dot32_nvfp4_bf16_1tok(
+                                    wc, sc2, act + static_cast<std::size_t>(sx) * kK + lane * 32);
+                                const float vx = sg16_sum(sg, ax) * wf;
+                                if (lane == 0) ybuf[ybase + sx] = vx;
+                            }
+                        } else {
+                            const auto wc = *reinterpret_cast<const sycl::uint2*>(wr + lane * 8);
+                            const std::uint8_t scb = sr[lane];
+                            float a0 = 0.0f, a1 = 0.0f;
+                            dot16_nvfp4_bf16_2tok(wc, scb,
+                                                  act + static_cast<std::size_t>(s0) * kK + lane * 16,
+                                                  act + static_cast<std::size_t>(s1) * kK + lane * 16,
+                                                  a0, a1);
+                            const float v0 = sg16_sum(sg, a0) * wf;
+                            const float v1 = sg16_sum(sg, a1) * wf;
+                            if (lane == 0) {
+                                ybuf[ybase + s0] = v0;
+                                ybuf[ybase + s1] = v1;
+                            }
+                            while ((rem_lo | rem_hi) != 0ull) {
+                                const int sx = pop_slot();
+                                const float ax = dot16_nvfp4_bf16_1tok(
+                                    wc, scb, act + static_cast<std::size_t>(sx) * kK + lane * 16);
+                                const float vx = sg16_sum(sg, ax) * wf;
+                                if (lane == 0) ybuf[ybase + sx] = vx;
+                            }
+                        }
+                    }
+
+                    if constexpr (FuseShared) {
+                        const std::uint8_t* sr = shared_dn_codes + static_cast<std::size_t>(ch) * kK;
+                        const float rscale = __bfloat162float(shared_dn_scales[ch]);
+                        if constexpr (kK == 256) {
+                            const auto wc = *reinterpret_cast<const sycl::uint4*>(sr + lane * 16);
+                            const std::uint32_t ww[4] = {wc.x(), wc.y(), wc.z(), wc.w()};
+                            for (int t = 0; t < M; ++t) {
+                                const auto x0 = *reinterpret_cast<const sycl::uint4*>(
+                                    shared_h + static_cast<std::size_t>(t) * kK + lane * 16);
+                                const auto x1 = *reinterpret_cast<const sycl::uint4*>(
+                                    shared_h + static_cast<std::size_t>(t) * kK + lane * 16 + 8);
+                                float a = 0.0f;
+                                a = fma_e4m3x4_bf16x4(ww[0], sycl::uint2(x0.x(), x0.y()), a);
+                                a = fma_e4m3x4_bf16x4(ww[1], sycl::uint2(x0.z(), x0.w()), a);
+                                a = fma_e4m3x4_bf16x4(ww[2], sycl::uint2(x1.x(), x1.y()), a);
+                                a = fma_e4m3x4_bf16x4(ww[3], sycl::uint2(x1.z(), x1.w()), a);
+                                const float v = sg16_sum(sg, a) * rscale;
+                                if (lane == 0) {
+                                    ybuf[ybase + MaxM * kTopK + t] =
+                                        sigmoid_f(shared_gate_logit[static_cast<std::size_t>(t) * gate_stride]) * v;
+                                }
+                            }
+                        } else {
+                            const auto wc0 = *reinterpret_cast<const sycl::uint4*>(sr + lane * 16);
+                            const auto wc1 = *reinterpret_cast<const sycl::uint4*>(sr + 256 + lane * 16);
+                            for (int t = 0; t < M; ++t) {
+                                const __nv_bfloat16* xt = shared_h + static_cast<std::size_t>(t) * kK;
+                                float a = 0.0f;
+                                const auto x00 = *reinterpret_cast<const sycl::uint4*>(xt + lane * 16);
+                                const auto x01 = *reinterpret_cast<const sycl::uint4*>(xt + lane * 16 + 8);
+                                a = fma_e4m3x4_bf16x4(wc0.x(), sycl::uint2(x00.x(), x00.y()), a);
+                                a = fma_e4m3x4_bf16x4(wc0.y(), sycl::uint2(x00.z(), x00.w()), a);
+                                a = fma_e4m3x4_bf16x4(wc0.z(), sycl::uint2(x01.x(), x01.y()), a);
+                                a = fma_e4m3x4_bf16x4(wc0.w(), sycl::uint2(x01.z(), x01.w()), a);
+                                const auto x10 = *reinterpret_cast<const sycl::uint4*>(xt + 256 + lane * 16);
+                                const auto x11 = *reinterpret_cast<const sycl::uint4*>(xt + 256 + lane * 16 + 8);
+                                a = fma_e4m3x4_bf16x4(wc1.x(), sycl::uint2(x10.x(), x10.y()), a);
+                                a = fma_e4m3x4_bf16x4(wc1.y(), sycl::uint2(x10.z(), x10.w()), a);
+                                a = fma_e4m3x4_bf16x4(wc1.z(), sycl::uint2(x11.x(), x11.y()), a);
+                                a = fma_e4m3x4_bf16x4(wc1.w(), sycl::uint2(x11.z(), x11.w()), a);
+                                const float v = sg16_sum(sg, a) * rscale;
+                                if (lane == 0) {
+                                    ybuf[ybase + MaxM * kTopK + t] =
+                                        sigmoid_f(shared_gate_logit[static_cast<std::size_t>(t) * gate_stride]) * v;
+                                }
+                            }
+                        }
+                    }
+
+                    // Subgroup-private combine: SG16 has 16 lanes, so lane t covers all M <= 16!
+                    sycl::group_barrier(sg);
+                    if (lane < M) {
+                        const int t = lane;
+                        float sum = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < kTopK; ++k) {
+                            const int sl = t * kTopK + k;
+                            sum = sycl::fma(wts[sl], ybuf[ybase + sl], sum);
+                        }
+                        if constexpr (FuseShared) {
+                            sum += ybuf[ybase + MaxM * kTopK + t];
+                        } else if (y_shared != nullptr) {
+                            sum += y_shared[static_cast<std::size_t>(t) * kH + ch];
+                        }
+                        if constexpr (PartialOut) {
+                            if constexpr (std::is_same_v<TPartial, float>) {
+                                y_partial[static_cast<std::size_t>(t) * kH + ch] = sum;
+                            } else {
+                                y_partial[static_cast<std::size_t>(t) * kH + ch] =
+                                    __float2bfloat16_rn(sum);
+                            }
+                        } else {
+                            const float* injp = inj + static_cast<std::size_t>(t) * 4;
+                            float* xbase =
+                                X + static_cast<std::size_t>(t) * dims::kStreamHidden + ch;
+                            xbase[0 * kH] = sycl::fma(injp[0], sum, xbase[0 * kH]);
+                            xbase[1 * kH] = sycl::fma(injp[1], sum, xbase[1 * kH]);
+                            xbase[2 * kH] = sycl::fma(injp[2], sum, xbase[2 * kH]);
+                            xbase[3 * kH] = sycl::fma(injp[3], sum, xbase[3 * kH]);
+                        }
+                    }
+                });
+        });
+        return;
+    }
 
     q.submit([&](sycl::handler& cgh) {
         sycl::local_accessor<int, 1> s_idx(MaxM * kTopK, cgh);
@@ -1386,7 +1907,7 @@ MoeDecodeWorkspace make_moe_decode_workspace(void* base) {
 
 void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::int32_t M,
                       std::int32_t* idx, float* wts, cudaStream_t stream) {
-    require(M >= 1 && M <= kMaxM, "moe_route_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_route_decode: M must be in 1..16");
     require(router_logits && idx && wts, "moe_route_decode: null pointer");
     require(router_ld >= kE, "moe_route_decode: router_ld < 256");
 
@@ -1405,7 +1926,7 @@ void moe_route_decode(const float* router_logits, std::int32_t router_ld, std::i
 void moe_router_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* router_w, std::int32_t M,
                              float* router_logits, std::int32_t* idx, float* wts,
                              std::uint32_t* done_counter, cudaStream_t stream) {
-    require(M >= 1 && M <= kMaxM, "moe_router_route_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_router_route_decode: M must be in 1..16");
     require(x && router_w && router_logits && idx && wts && done_counter,
             "moe_router_route_decode: null pointer");
     auto& q = sycl_rt::queue(stream);
@@ -1418,7 +1939,9 @@ void moe_router_route_decode(const __nv_bfloat16* x, const __nv_bfloat16* router
     case 6: launch_moe_router_route_decode<6>(q, x, router_w, router_logits, idx, wts, done_counter); return;
     case 7: launch_moe_router_route_decode<7>(q, x, router_w, router_logits, idx, wts, done_counter); return;
     case 8: launch_moe_router_route_decode<8>(q, x, router_w, router_logits, idx, wts, done_counter); return;
-    default: return;
+    default:
+        launch_moe_router_route_decode_wide(q, x, router_w, M, router_logits, idx, wts, done_counter);
+        return;
     }
 }
 
@@ -1426,7 +1949,7 @@ void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* i
                    const Nvfp4Experts& experts, __nv_bfloat16* act, bool pdl, cudaStream_t stream,
                    std::int32_t tp) {
     (void)pdl;
-    require(M >= 1 && M <= kMaxM, "moe_up_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_up_decode: M must be in 1..16");
     require(tp == 1 || tp == 2, "moe_up_decode: tp must be 1 or 2");
     require(x && idx && experts.w13 && experts.w13_scale && experts.w13_gate_factor &&
                 experts.w13_up_factor && act,
@@ -1435,12 +1958,16 @@ void moe_up_decode(const __nv_bfloat16* x, std::int32_t M, const std::int32_t* i
     if (tp == 1) {
         if (M == 1) {
             launch_moe_up_decode<kI, 1>(q, x, M, idx, experts, act);
+        } else if (M <= 8) {
+            launch_moe_up_decode<kI, 8>(q, x, M, idx, experts, act);
         } else {
             launch_moe_up_decode<kI, kMaxM>(q, x, M, idx, experts, act);
         }
     } else {
         if (M == 1) {
             launch_moe_up_decode<kI / 2, 1>(q, x, M, idx, experts, act);
+        } else if (M <= 8) {
+            launch_moe_up_decode<kI / 2, 8>(q, x, M, idx, experts, act);
         } else {
             launch_moe_up_decode<kI / 2, kMaxM>(q, x, M, idx, experts, act);
         }
@@ -1452,7 +1979,7 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
                              const float* inj, float* X, bool pdl, cudaStream_t stream,
                              std::int32_t tp) {
     (void)pdl;
-    require(M >= 1 && M <= kMaxM, "moe_down_combine_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_down_combine_decode: M must be in 1..16");
     require(tp == 1 || tp == 2, "moe_down_combine_decode: tp must be 1 or 2");
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && inj && X,
             "moe_down_combine_decode: null pointer");
@@ -1461,6 +1988,9 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
         if (M == 1) {
             launch_moe_down_decode<kI, 1, false, float>(q, act, M, idx, wts, experts, y_shared,
                                                         inj, X, nullptr);
+        } else if (M <= 8) {
+            launch_moe_down_decode<kI, 8, false, float>(q, act, M, idx, wts, experts, y_shared,
+                                                        inj, X, nullptr);
         } else {
             launch_moe_down_decode<kI, kMaxM, false, float>(q, act, M, idx, wts, experts, y_shared,
                                                             inj, X, nullptr);
@@ -1468,6 +1998,9 @@ void moe_down_combine_decode(const __nv_bfloat16* act, std::int32_t M, const std
     } else {
         if (M == 1) {
             launch_moe_down_decode<kI / 2, 1, false, float>(q, act, M, idx, wts, experts, y_shared,
+                                                            inj, X, nullptr);
+        } else if (M <= 8) {
+            launch_moe_down_decode<kI / 2, 8, false, float>(q, act, M, idx, wts, experts, y_shared,
                                                             inj, X, nullptr);
         } else {
             launch_moe_down_decode<kI / 2, kMaxM, false, float>(q, act, M, idx, wts, experts,
@@ -1482,13 +2015,16 @@ void moe_down_partial_decode_bf16(const __nv_bfloat16* act, std::int32_t M,
                                   __nv_bfloat16* y_out, bool pdl, cudaStream_t stream,
                                   std::int32_t tp) {
     (void)pdl;
-    require(M >= 1 && M <= kMaxM, "moe_down_partial_decode_bf16: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_down_partial_decode_bf16: M must be in 1..16");
     require(tp == 2, "moe_down_partial_decode_bf16: tp must be 2");
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && y_out,
             "moe_down_partial_decode_bf16: null pointer");
     auto& q = sycl_rt::queue(stream);
     if (M == 1) {
         launch_moe_down_decode<kI / 2, 1, true, __nv_bfloat16>(q, act, M, idx, wts, experts,
+                                                               y_shared, nullptr, nullptr, y_out);
+    } else if (M <= 8) {
+        launch_moe_down_decode<kI / 2, 8, true, __nv_bfloat16>(q, act, M, idx, wts, experts,
                                                                y_shared, nullptr, nullptr, y_out);
     } else {
         launch_moe_down_decode<kI / 2, kMaxM, true, __nv_bfloat16>(
@@ -1501,13 +2037,16 @@ void moe_down_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M,
                                  const Nvfp4Experts& experts, const float* y_shared, float* y_out,
                                  bool pdl, cudaStream_t stream, std::int32_t tp) {
     (void)pdl;
-    require(M >= 1 && M <= kMaxM, "moe_down_partial_decode_f32: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_down_partial_decode_f32: M must be in 1..16");
     require(tp == 2, "moe_down_partial_decode_f32: tp must be 2");
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor && y_out,
             "moe_down_partial_decode_f32: null pointer");
     auto& q = sycl_rt::queue(stream);
     if (M == 1) {
         launch_moe_down_decode<kI / 2, 1, true, float>(q, act, M, idx, wts, experts, y_shared,
+                                                       nullptr, nullptr, y_out);
+    } else if (M <= 8) {
+        launch_moe_down_decode<kI / 2, 8, true, float>(q, act, M, idx, wts, experts, y_shared,
                                                        nullptr, nullptr, y_out);
     } else {
         launch_moe_down_decode<kI / 2, kMaxM, true, float>(q, act, M, idx, wts, experts, y_shared,
@@ -1519,7 +2058,7 @@ void moe_up_shared_decode(const __nv_bfloat16* x, std::int32_t M, const std::int
                           const Nvfp4Experts& experts, const std::uint8_t* shared_gu_codes,
                           const __nv_bfloat16* shared_gu_scales, __nv_bfloat16* act,
                           __nv_bfloat16* shared_h, cudaStream_t stream, std::int32_t tp) {
-    require(M >= 1 && M <= kMaxM, "moe_up_shared_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_up_shared_decode: M must be in 1..16");
     require(tp == 1 || tp == 2, "moe_up_shared_decode: tp must be 1 or 2");
     require(x && idx && experts.w13 && experts.w13_scale && experts.w13_gate_factor &&
                 experts.w13_up_factor && shared_gu_codes && shared_gu_scales && act && shared_h,
@@ -1529,6 +2068,9 @@ void moe_up_shared_decode(const __nv_bfloat16* x, std::int32_t M, const std::int
         if (M == 1) {
             launch_moe_up_decode<kI, 1, true>(q, x, M, idx, experts, act, shared_gu_codes,
                                               shared_gu_scales, shared_h);
+        } else if (M <= 8) {
+            launch_moe_up_decode<kI, 8, true>(q, x, M, idx, experts, act, shared_gu_codes,
+                                              shared_gu_scales, shared_h);
         } else {
             launch_moe_up_decode<kI, kMaxM, true>(q, x, M, idx, experts, act, shared_gu_codes,
                                                   shared_gu_scales, shared_h);
@@ -1536,6 +2078,9 @@ void moe_up_shared_decode(const __nv_bfloat16* x, std::int32_t M, const std::int
     } else {
         if (M == 1) {
             launch_moe_up_decode<kI / 2, 1, true>(q, x, M, idx, experts, act, shared_gu_codes,
+                                                  shared_gu_scales, shared_h);
+        } else if (M <= 8) {
+            launch_moe_up_decode<kI / 2, 8, true>(q, x, M, idx, experts, act, shared_gu_codes,
                                                   shared_gu_scales, shared_h);
         } else {
             launch_moe_up_decode<kI / 2, kMaxM, true>(q, x, M, idx, experts, act, shared_gu_codes,
@@ -1552,7 +2097,7 @@ void moe_down_shared_combine_decode(const __nv_bfloat16* act, std::int32_t M,
                                     const float* shared_gate_logit, std::int32_t gate_stride,
                                     const float* inj, float* X, cudaStream_t stream,
                                     std::int32_t tp) {
-    require(M >= 1 && M <= kMaxM, "moe_down_shared_combine_decode: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_down_shared_combine_decode: M must be in 1..16");
     require(tp == 1 || tp == 2, "moe_down_shared_combine_decode: tp must be 1 or 2");
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor &&
                 shared_h && shared_dn_codes && shared_dn_scales && shared_gate_logit && inj && X,
@@ -1563,6 +2108,10 @@ void moe_down_shared_combine_decode(const __nv_bfloat16* act, std::int32_t M,
             launch_moe_down_decode<kI, 1, false, float, true>(
                 q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
                 shared_dn_scales, shared_gate_logit, gate_stride);
+        } else if (M <= 8) {
+            launch_moe_down_decode<kI, 8, false, float, true>(
+                q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
+                shared_dn_scales, shared_gate_logit, gate_stride);
         } else {
             launch_moe_down_decode<kI, kMaxM, false, float, true>(
                 q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
@@ -1571,6 +2120,10 @@ void moe_down_shared_combine_decode(const __nv_bfloat16* act, std::int32_t M,
     } else {
         if (M == 1) {
             launch_moe_down_decode<kI / 2, 1, false, float, true>(
+                q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
+                shared_dn_scales, shared_gate_logit, gate_stride);
+        } else if (M <= 8) {
+            launch_moe_down_decode<kI / 2, 8, false, float, true>(
                 q, act, M, idx, wts, experts, nullptr, inj, X, nullptr, shared_h, shared_dn_codes,
                 shared_dn_scales, shared_gate_logit, gate_stride);
         } else {
@@ -1588,7 +2141,7 @@ void moe_down_shared_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M
                                         const __nv_bfloat16* shared_dn_scales,
                                         const float* shared_gate_logit, std::int32_t gate_stride,
                                         float* y_out, cudaStream_t stream, std::int32_t tp) {
-    require(M >= 1 && M <= kMaxM, "moe_down_shared_partial_decode_f32: M must be in 1..8");
+    require(M >= 1 && M <= kMaxM, "moe_down_shared_partial_decode_f32: M must be in 1..16");
     require(tp == 2, "moe_down_shared_partial_decode_f32: tp must be 2");
     require(act && idx && wts && experts.w2 && experts.w2_scale && experts.w2_factor &&
                 shared_h && shared_dn_codes && shared_dn_scales && shared_gate_logit && y_out,
@@ -1596,6 +2149,10 @@ void moe_down_shared_partial_decode_f32(const __nv_bfloat16* act, std::int32_t M
     auto& q = sycl_rt::queue(stream);
     if (M == 1) {
         launch_moe_down_decode<kI / 2, 1, true, float, true>(
+            q, act, M, idx, wts, experts, nullptr, nullptr, nullptr, y_out, shared_h,
+            shared_dn_codes, shared_dn_scales, shared_gate_logit, gate_stride);
+    } else if (M <= 8) {
+        launch_moe_down_decode<kI / 2, 8, true, float, true>(
             q, act, M, idx, wts, experts, nullptr, nullptr, nullptr, y_out, shared_h,
             shared_dn_codes, shared_dn_scales, shared_gate_logit, gate_stride);
     } else {

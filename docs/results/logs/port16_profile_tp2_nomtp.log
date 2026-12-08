@@ -1,0 +1,5 @@
+[2026-12-08 00:40:39.003] [profile] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.47s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-08 00:40:41.600] [profile] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.59s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-08 00:40:41.990] [profile] [info] loaded Qwen4 vision tower (333 BF16 tensors, 851.8 MiB VRAM) in 0.39s
+[2026-12-08 00:40:42.051] [profile] [info] runtime ready in 12.0 s: tp 2 (gpus 0,1), per-gpu: dense 1.31 GiB, NVFP4 experts 8.44 GiB, state 0.13 GiB, workspace 0.57 GiB, PLE mmap 19.07 GiB, ctx 16384, chunk 2048, kv k8v8, dense fp8, mtp off, vision 0.83 GiB
+CUDA-graph T=1 decode: 6523.77 us/step (153.29 tok/s)

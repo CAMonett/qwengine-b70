@@ -1,6 +1,6 @@
 #pragma once
 
-// Decode/verify steps. One graph per (width T = 1..8, greedy) per TP rank runs single-slot
+// Decode/verify steps. One graph per (width T = 1..16, greedy) per TP rank runs single-slot
 // speculative decode/verify for any sequence slot, and one graph per width B = 2..max_parallel
 // per TP rank runs true batched decode across B independent sequence slots.
 #include "core/arena.h"
@@ -34,7 +34,7 @@ struct BatchedSlotInput {
 };
 
 struct BatchedStepResult {
-  int32_t sampled[kStepMaxTokens] = {};
+  int32_t sampled[kStepMaxParallel] = {};
   int32_t count = 0;
   double seconds = 0;
 };
@@ -94,7 +94,7 @@ class StepRunner {
   bool logit_diagnostics_;
   int32_t max_parallel_ = 1;
   bool captured_paged_mode_ = false;
-  std::array<bool, kStepMaxTokens> slot_raw_greedy_{};
+  std::array<bool, kStepMaxParallel> slot_raw_greedy_{};
   std::array<DeviceBuffer, 2> dev_{};
   MappedHostBuffer host_;  // StepInDev, StepOutDev, BatchedStepInDev, BatchedStepOutDev
   std::array<StepInDev*, 2> in_dev_{nullptr, nullptr};
@@ -116,14 +116,14 @@ class StepRunner {
   StepOutDev* out_mapped_ = nullptr;
   const BatchedStepInDev* batched_in_mapped_ = nullptr;
   BatchedStepOutDev* batched_out_mapped_ = nullptr;
-  std::array<std::array<int32_t, kStepMaxTokens>, kStepMaxTokens> last_mtp_{};
-  std::array<int32_t, kStepMaxTokens> last_mtp_count_{};
+  std::array<std::array<int32_t, kStepMaxTokens>, kStepMaxParallel> last_mtp_{};
+  std::array<int32_t, kStepMaxParallel> last_mtp_count_{};
   // Single-slot graphs: [rank][raw_greedy ? 1 : 0][T]
   std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>,
              2>
       graphs_{};
   // Batched decode graphs: [rank][B]
-  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>
+  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxParallel + 1>, 2>
       batched_graphs_{};
 };
 

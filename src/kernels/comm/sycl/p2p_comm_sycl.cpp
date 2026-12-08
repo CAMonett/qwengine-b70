@@ -96,12 +96,27 @@ void launch_ar_gr_write(sycl::queue& q, int rank, const TPartial* local_src,
             const int n = T * H;
 
             // Phase 1: PCIe posted-write push of local partial slice into peer's local VRAM.
+            // For FP32 decode/verify steps (T <= 16), each work-item owns at most 4 float4s
+            // (T <= 8: 1 CTA = 1024 threads, n4 <= 4096; T = 9..16: 2 CTAs = 2048 threads,
+            // n4 <= 8192). Cache local_src in registers during Phase 1 to eliminate the Phase 3
+            // local GDDR6 re-read of local_src.
+            sycl::float4 cached[4];
+            const bool cache_local = std::is_same_v<TPartial, float> && (T <= 16);
             if constexpr (std::is_same_v<TPartial, float>) {
                 const int n4 = n / 4;
                 const auto* sv = reinterpret_cast<const sycl::float4*>(local_src);
                 auto* dv = reinterpret_cast<sycl::float4*>(par ? peer_dst1 : peer_dst0);
-                for (int idx = tid_glb; idx < n4; idx += stride) {
-                    dv[idx] = sv[idx];
+                if (cache_local) {
+                    int k = 0;
+                    for (int idx = tid_glb; idx < n4; idx += stride, ++k) {
+                        const sycl::float4 v = sv[idx];
+                        cached[k] = v;
+                        dv[idx] = v;
+                    }
+                } else {
+                    for (int idx = tid_glb; idx < n4; idx += stride) {
+                        dv[idx] = sv[idx];
+                    }
                 }
             } else {
                 const int n8 = n / 8;
@@ -128,28 +143,51 @@ void launch_ar_gr_write(sycl::queue& q, int rank, const TPartial* local_src,
 
             // Phase 3: 100% local GDDR6 reads in exact rank0 + rank1 order + 4-stream GR write.
             const TPartial* local_recv = par ? local_recv1 : local_recv0;
-            const TPartial* p0 = (rank == 0) ? local_src : local_recv;
-            const TPartial* p1 = (rank == 0) ? local_recv : local_src;
 
             if constexpr (std::is_same_v<TPartial, float>) {
                 const int n4 = n / 4;
-                const auto* p0v = reinterpret_cast<const sycl::float4*>(p0);
-                const auto* p1v = reinterpret_cast<const sycl::float4*>(p1);
-                for (int idx = tid_glb; idx < n4; idx += stride) {
-                    const int elem = idx * 4;
-                    const int t = elem / H;
-                    const int d = elem - t * H;
-                    const sycl::float4 y = p0v[idx] + p1v[idx];
-                    const float* it = inj + t * 4;
+                if (cache_local) {
+                    const auto* rv = reinterpret_cast<const sycl::float4*>(local_recv);
+                    int k = 0;
+                    for (int idx = tid_glb; idx < n4; idx += stride, ++k) {
+                        const int elem = idx * 4;
+                        const int t = elem / H;
+                        const int d = elem - t * H;
+                        const sycl::float4 loc = cached[k];
+                        const sycl::float4 rem = rv[idx];
+                        const sycl::float4 y = (rank == 0) ? (loc + rem) : (rem + loc);
+                        const float* it = inj + t * 4;
 #pragma unroll
-                    for (int s = 0; s < 4; ++s) {
-                        const float w = it[s];
-                        auto* dst = reinterpret_cast<sycl::float4*>(
-                            X + (static_cast<std::size_t>(t) * 4 + s) * H + d);
-                        *dst = *dst + y * w;
+                        for (int s = 0; s < 4; ++s) {
+                            const float w = it[s];
+                            auto* dst = reinterpret_cast<sycl::float4*>(
+                                X + (static_cast<std::size_t>(t) * 4 + s) * H + d);
+                            *dst = *dst + y * w;
+                        }
+                    }
+                } else {
+                    const TPartial* p0 = (rank == 0) ? local_src : local_recv;
+                    const TPartial* p1 = (rank == 0) ? local_recv : local_src;
+                    const auto* p0v = reinterpret_cast<const sycl::float4*>(p0);
+                    const auto* p1v = reinterpret_cast<const sycl::float4*>(p1);
+                    for (int idx = tid_glb; idx < n4; idx += stride) {
+                        const int elem = idx * 4;
+                        const int t = elem / H;
+                        const int d = elem - t * H;
+                        const sycl::float4 y = p0v[idx] + p1v[idx];
+                        const float* it = inj + t * 4;
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            const float w = it[s];
+                            auto* dst = reinterpret_cast<sycl::float4*>(
+                                X + (static_cast<std::size_t>(t) * 4 + s) * H + d);
+                            *dst = *dst + y * w;
+                        }
                     }
                 }
             } else {
+                const TPartial* p0 = (rank == 0) ? local_src : local_recv;
+                const TPartial* p1 = (rank == 0) ? local_recv : local_src;
                 const int n8 = n / 8;
                 const auto* p0v = reinterpret_cast<const sycl::uint4*>(p0);
                 const auto* p1v = reinterpret_cast<const sycl::uint4*>(p1);

@@ -616,7 +616,7 @@ void dflash_conv_finish_add_rmsnorm(const __nv_bfloat16* sub_out, const __nv_bfl
 void dflash_qk_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                          const __nv_bfloat16* k_norm_w, const std::int32_t* frontier_dev,
                          std::int32_t B, float eps, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
-                         __nv_bfloat16* v_out, cudaStream_t stream) {
+                         __nv_bfloat16* v_out, cudaStream_t stream, std::int32_t hop_offset) {
     auto& q = sycl_rt::queue(stream);
     const std::size_t n_heads = static_cast<std::size_t>(kDflashQHeads + 2 * kDflashKvHeads);
     q.submit([&](sycl::handler& cgh) {
@@ -656,7 +656,7 @@ void dflash_qk_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                 const float n0 = x0 * rstd * static_cast<float>(nw[tid]);
                 const float n1 = x1 * rstd * static_cast<float>(nw[tid + 64]);
                 float s, c;
-                df_rope_sincos(*frontier_dev + t, tid, s, c);
+                df_rope_sincos(*frontier_dev + hop_offset + t, tid, s, c);
 
                 __nv_bfloat16* dst =
                     is_q ? (q_out + static_cast<std::int64_t>(t) * kDflashHidden +
@@ -675,7 +675,7 @@ void dflash_swa_attention(const __nv_bfloat16* q_in, const __nv_bfloat16* k_bloc
                           std::int32_t B, std::int32_t sliding_window, std::int32_t ring_cap,
                           bool is_causal, __nv_bfloat16* attn_out, float* split_ws,
                           cudaStream_t stream, const std::int32_t* single_slot,
-                          std::size_t slot_stride_elems) {
+                          std::size_t slot_stride_elems, std::int32_t hop_offset) {
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_swa_attention: ring_cap must be power of 2");
     }
@@ -715,7 +715,7 @@ void dflash_swa_attention(const __nv_bfloat16* q_in, const __nv_bfloat16* k_bloc
                 const __nv_bfloat16* v_ring_s = v_ring + slot_off;
 
                 const std::int32_t frontier = *frontier_dev;
-                const std::int32_t lo_all = std::max(0, frontier - (sliding_window - 1));
+                const std::int32_t lo_all = std::max(0, frontier + hop_offset - (sliding_window - 1));
                 const std::int32_t hi_all = frontier + B - 1;
                 const std::int32_t total_k = hi_all - lo_all + 1;
                 const std::int32_t per = (total_k + kDflashAttnSplits - 1) / kDflashAttnSplits;
@@ -744,9 +744,9 @@ void dflash_swa_attention(const __nv_bfloat16* q_in, const __nv_bfloat16* k_bloc
                     return;
                 }
 
-                const std::int32_t p_q = frontier + q_idx;
+                const std::int32_t p_q = frontier + hop_offset + q_idx;
                 const std::int32_t my_lo = std::max(0, p_q - (sliding_window - 1));
-                const std::int32_t my_hi = is_causal ? p_q : (frontier + B - 1);
+                const std::int32_t my_hi = is_causal ? (frontier + q_idx) : (frontier + B - 1);
 
                 constexpr float kScale = 0.08838834764831844f;  // 1 / sqrt(128)
                 float qr0[8] = {}, qr1[8] = {};
@@ -1107,7 +1107,7 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const std::int32_t* frontier_dev, const std::uint32_t* seq_dev,
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, std::int32_t hop_offset) {
     auto& q = sycl_rt::queue(stream);
     q.submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> smem(16, cgh);
@@ -1186,7 +1186,7 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                                 }
                             }
                             const float u =
-                                df_sampling_uniform(cfg.seed, frontier + 1 + i,
+                                df_sampling_uniform(cfg.seed, frontier + hop_offset + 1 + i,
                                                     kSamplePurposeDraft, seq);
                             float cdf = 0.0f;
                             best = kDflashSelectorTopK - 1;

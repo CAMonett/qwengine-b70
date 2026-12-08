@@ -379,6 +379,7 @@ int main(int argc, char** argv) {
             else if (a == "--dflash-dir" && i + 1 < argc) opt.dflash_dir = argv[++i];
             else if (a == "--dflash-draft-head") opt.dflash_use_draft_head = true;
             else if (a == "--dflash-full-head") opt.dflash_use_draft_head = false;
+            else if (a == "--dflash-hops" && i + 1 < argc) opt.dflash_hops = std::stoi(argv[++i]);
             else if (a == "--pos" && i + 1 < argc) ctx_pos = std::stoi(argv[++i]);
             else if (a == "--ctx" && i + 1 < argc) opt.max_context = std::stoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = std::stoi(argv[++i]);
@@ -450,6 +451,9 @@ int main(int argc, char** argv) {
                 measure_width(5);
                 measure_width(6);
                 measure_width(7);
+                measure_width(11);
+                measure_width(14);
+                measure_width(15);
             }
         }
 

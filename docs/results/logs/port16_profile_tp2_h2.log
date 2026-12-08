@@ -1,0 +1,17 @@
+[2026-12-08 00:38:36.439] [profile] [info] loaded Qwen4-35B-A3B (tp=2 rank=0) in 2.32s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-08 00:38:38.973] [profile] [info] loaded Qwen4-35B-A3B (tp=2 rank=1) in 2.53s: dense 1.31 GiB, experts 8.44 GiB, mtp 0.00 GiB, embed 0.95 GiB (vram)
+[2026-12-08 00:38:39.369] [profile] [info] loaded Qwen4 vision tower (333 BF16 tensors, 851.8 MiB VRAM) in 0.39s
+[2026-12-08 00:38:39.565] [profile] [info] loaded DFlash2 (qwen4-35b-a3b-dflash2) in 0.19s: 498.9 MiB VRAM (fp8 255.2 + bf16 243.7), taps=[19,23,27,31,35], block=8, window=2048, causal=true
+[2026-12-08 00:38:39.569] [profile] [info] Draft head: 32768 draft-vocabulary rows (64.0 MiB) + 512-token per-sequence supplement
+[2026-12-08 00:38:39.619] [profile] [info] runtime ready in 11.3 s: tp 2 (gpus 0,1), per-gpu: dense 1.37 GiB, NVFP4 experts 8.44 GiB, state 0.13 GiB, workspace 0.62 GiB, PLE mmap 19.07 GiB, ctx 16384, chunk 2048, kv k8v8, dense fp8, mtp off, dflash2 0.49 GiB, vision 0.83 GiB
+CUDA-graph T=1 decode: 9043.12 us/step (110.58 tok/s)
+CUDA-graph T=2 verify+DFlash2: 10073.07 us/step (99.27 steps/s)
+CUDA-graph T=3 verify+DFlash2: 11531.81 us/step (86.72 steps/s)
+CUDA-graph T=4 verify+DFlash2: 12010.93 us/step (83.26 steps/s)
+CUDA-graph T=5 verify+DFlash2: 12717.79 us/step (78.63 steps/s)
+CUDA-graph T=6 verify+DFlash2: 13263.02 us/step (75.40 steps/s)
+CUDA-graph T=7 verify+DFlash2: 14005.18 us/step (71.40 steps/s)
+CUDA-graph T=8 verify+DFlash2: 14431.59 us/step (69.29 steps/s)
+CUDA-graph T=12 verify+DFlash2: 19299.16 us/step (51.82 steps/s)
+CUDA-graph T=15 verify+DFlash2: 21190.99 us/step (47.19 steps/s)
+CUDA-graph T=16 verify+DFlash2: 21719.32 us/step (46.04 steps/s)

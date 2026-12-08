@@ -125,7 +125,8 @@ public:
                             const int32_t* add_count_dev, const uint32_t* seq_dev,
                             const kernels::SamplingConfig* sampling_cfg, int32_t* drafts_out,
                             kernels::DraftDistribution* dists_out, bool use_draft_head,
-                            cudaStream_t s, const int32_t* single_slot = nullptr);
+                            cudaStream_t s, const int32_t* single_slot = nullptr,
+                            int32_t hop_offset = 0);
 
     // Background branch (verify GDN/PLE folds overlapped with MTP drafts).
     cudaStream_t fork_background(cudaStream_t s);

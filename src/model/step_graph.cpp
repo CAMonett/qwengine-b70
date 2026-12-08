@@ -400,7 +400,15 @@ void StepRunner::enqueue_step_rank0(int32_t T, cudaStream_t s, bool draft, bool 
             fwd.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->positions[0],
                                    &out_dev_[0]->licensed_count, &in_dev_[0]->seq, config_dev_,
                                    out_dev_[0]->mtp_drafts, dists_->next,
-                                   rt_.options().dflash_use_draft_head, s, &in_dev_[0]->slot);
+                                   rt_.options().dflash_use_draft_head, s, &in_dev_[0]->slot, 0);
+            if (rt_.options().dflash_hops == 2) {
+                constexpr int32_t S = k::kDflashDraftSlots;
+                fwd.dflash_draft_block(&out_dev_[0]->mtp_drafts[S - 1], &in_dev_[0]->positions[0],
+                                       &out_dev_[0]->licensed_count, &in_dev_[0]->seq,
+                                       config_dev_, out_dev_[0]->mtp_drafts + S,
+                                       dists_->next + S, rt_.options().dflash_use_draft_head, s,
+                                       &in_dev_[0]->slot, S);
+            }
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s);
         }
     } else if (draft && mtp_) {
@@ -563,7 +571,15 @@ void StepRunner::enqueue_step_tp2_eager(int32_t T, bool draft, bool raw_greedy) 
                                               &out_dev_[0]->licensed_count, &in_dev_[0]->seq,
                                               config_dev_, out_dev_[0]->mtp_drafts, dists_->next,
                                               rt_.options().dflash_use_draft_head, s0,
-                                              &in_dev_[0]->slot);
+                                              &in_dev_[0]->slot, 0);
+            if (rt_.options().dflash_hops == 2) {
+                constexpr int32_t S = k::kDflashDraftSlots;
+                rt_.forward(0).dflash_draft_block(
+                    &out_dev_[0]->mtp_drafts[S - 1], &in_dev_[0]->positions[0],
+                    &out_dev_[0]->licensed_count, &in_dev_[0]->seq, config_dev_,
+                    out_dev_[0]->mtp_drafts + S, dists_->next + S,
+                    rt_.options().dflash_use_draft_head, s0, &in_dev_[0]->slot, S);
+            }
             if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
         }
     } else if (draft && mtp_) {
@@ -728,7 +744,7 @@ StepResult StepRunner::finish(double seconds, bool draft, int32_t slot) {
         throw std::runtime_error("step produced an invalid token count");
     }
     std::memcpy(r.licensed, out_host_->licensed, sizeof(int32_t) * std::size_t(r.count));
-    const int32_t max_d = dflash_ ? k::kDflashDraftSlots : kMtpDrafts;
+    const int32_t max_d = dflash_ ? (rt_.options().dflash_hops * k::kDflashDraftSlots) : kMtpDrafts;
     r.mtp_count         = draft ? max_d : 0;
     if (draft) std::memcpy(r.mtp_drafts, out_host_->mtp_drafts, sizeof(int32_t) * std::size_t(max_d));
     if (logit_diagnostics_) {
@@ -805,7 +821,14 @@ StepResult StepRunner::first_token(int32_t length, int32_t slot) {
         rt_.sync_dflash_supplement(s0, slot);
         fwd0.dflash_draft_block(&out_dev_[0]->anchor, &in_dev_[0]->length, nullptr, &in_dev_[0]->seq,
                                 config_dev_, out_dev_[0]->mtp_drafts, dists_->next,
-                                rt_.options().dflash_use_draft_head, s0, &in_dev_[0]->slot);
+                                rt_.options().dflash_use_draft_head, s0, &in_dev_[0]->slot, 0);
+        if (rt_.options().dflash_hops == 2) {
+            constexpr int32_t S = k::kDflashDraftSlots;
+            fwd0.dflash_draft_block(&out_dev_[0]->mtp_drafts[S - 1], &in_dev_[0]->length, nullptr,
+                                    &in_dev_[0]->seq, config_dev_, out_dev_[0]->mtp_drafts + S,
+                                    dists_->next + S, rt_.options().dflash_use_draft_head, s0,
+                                    &in_dev_[0]->slot, S);
+        }
         if (use_slot_dists) step_save_slot_dists(in_dev_[0], dists_, slot_dists_, s0);
     } else if (draft_mtp) {
         if (tp2) {

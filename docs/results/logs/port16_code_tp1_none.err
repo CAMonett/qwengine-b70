@@ -1,0 +1,27 @@
+2026-12-08 00:35:53.426 info [qwengine] loaded Qwen4-35B-A3B from ~/models/qwengine/qwen4-35b-a3b-nvfp4 in 14.0 s
+generated ids: 71093 10504 198 2159 39818 8251 476 4559 313 271 1193 76176 13429 313 198 262 514 1866 76753 283 220 20 26 198 262 514 580 3549 7393 20971 283 220 21 15 15 15 15 26 198 262 514 2763 3764 1783 20759 283 220 17 20 15 26 198 262 514 1866 3764 1783 20759 283 220 23 15 15 15 26 198 262 1744 21979 4322 18410 283 804 26 198 10738 271 390 12204 3764 1783 20759 2654 76176 13429 5 4687 11 514 4621 8 313 198 262 413 318 53642 2564 220 15 8 460 4687 17262 3764 1783 20759 26 198 262 514 7383 283 4687 17262 3764 1783 20759 26 198 262 364 318 390 585 283 220 15 26 585 361 4621 26 3333 72 8 313 198 285 413 318 21572 2518 4687 6469 3764 1783 20759 593 220 17 8 313 198 309 460 4687 6469 3764 1783 20759 26 198 285 333 198 285 7383 11076 220 17 26 198 262 333 198 262 460 7383 26 198 92 271 2554 1220 60631 4620 1494 1696 4620 11 713 76176 13429 5 4687 11 514 4621 8 313 198 262 413 318 53642 2518 4687 6469 76753 8 460 867 26 198 262 413 318 1211 4620 606 220 19 17 24 1321 1696 4620 606 220 20 15 17 1321 1696 4620 606 220 20 15 18 1321 1696 4620 606 220 20 15 19 8 313 198 285 460 804 26
+sampling                    greedy (temperature 0)
+finish reason               output-limit
+prompt tokens               345
+reused prompt tokens        0
+generated tokens            256
+reasoning tokens            0
+prepare                     0.002 s
+prefill                     2.030 s
+decode                      2.017 s
+total                       4.061 s
+prefill speed               169.9 tok/s
+decode speed                126.4 tok/s
+speculation                 none
+spec rounds (mtp/lookup)    0 / 0
+spec accepted/drafted       0 / 0
+spec tokens per round       1.00 tok/round
+spec accepted by position   0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+ple lookups                 9600
+dense weights (vram)        2.20 GiB
+nvfp4 experts (vram)        16.88 GiB
+state+kv (vram)             1.41 GiB
+workspace (vram)            1.35 GiB
+host embedding (ram)        0.00 GiB
+ple table (mmap)            19.07 GiB
+host pinned                 0.13 GiB

@@ -93,6 +93,11 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dflash_use_draft_head = true;
     } else if (arg == "--dflash-full-head") {
         options.dflash_use_draft_head = false;
+    } else if (arg == "--dflash-hops") {
+        options.dflash_hops = parse_u32(value("--dflash-hops"), "dflash-hops");
+        if (options.dflash_hops < 1 || options.dflash_hops > 2) {
+            throw std::invalid_argument("--dflash-hops must be 1 or 2");
+        }
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--parallel") {
@@ -187,12 +192,16 @@ void validate_engine_options(const EngineOptions& options) {
     if (options.tp_size == 2 && options.devices[0] == options.devices[1]) {
         throw std::invalid_argument("--tp 2 requires two distinct CUDA devices (--devices D0,D1)");
     }
+    if (options.dflash_hops < 1 || options.dflash_hops > 2) {
+        throw std::invalid_argument("--dflash-hops must be 1 or 2");
+    }
 }
 
 std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
+           "  --dflash-hops 1|2         DFlash2 chained draft hops: 1 (7 drafts) or 2 (14 drafts, default 1)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --parallel N              concurrent sequence slots, 1..8 (default 1)\n"
            "  --batch-min N             min decoding slots for batched decode, 0=auto or 2..8 (default 0)\n"

@@ -30,7 +30,7 @@ int32_t round_capacity(int32_t tokens) {
 }
 
 int32_t validate_parallel(int32_t max_parallel) {
-  if (max_parallel < 1 || max_parallel > dims::kMaxStepTokens) {
+  if (max_parallel < 1 || max_parallel > dims::kMaxParallel) {
     throw std::invalid_argument("max_parallel must be in [1, 8]");
   }
   return max_parallel;
