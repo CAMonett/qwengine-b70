@@ -11,18 +11,6 @@ RUN="$ROOT/.run"
 NOTIFY=0
 MODE=systemd
 
-# Prefer the Intel Arc Pro B70 AOT build (build-bmg/), falling back to other build dirs if present.
-if [[ -x "$ROOT/build-bmg/apps/qwengine-serve" ]]; then
-  BUILD="$ROOT/build-bmg"
-elif [[ -x "$ROOT/build-pvc/apps/qwengine-serve" ]]; then
-  BUILD="$ROOT/build-pvc"
-elif [[ -x "$ROOT/build-install/apps/qwengine-serve" ]]; then
-  BUILD="$ROOT/build-install"
-else
-  BUILD="$ROOT/build"
-fi
-SERVER="$BUILD/apps/qwengine-serve"
-PROFILE="$BUILD/profile.env"
 
 usage() {
   cat <<HELP
@@ -61,6 +49,8 @@ Settings: environment variables, or shell assignments in $CONFIG (the environmen
   QWENGINE_PLE_RESIDENCY  PLE table residency: mmap (default, page cache) or anon (copied into
                           anonymous THP memory at startup; the systemd unit then gets
                           MemorySwapMax=0 and the page-cache prewarm is skipped)
+  QWENGINE_BUILD_DIR      directory holding apps/qwengine-serve, absolute or relative to the repo
+                          (default: build-bmg, else build-pvc, build-install, build)
   QW_SYCL_GRAPH           optional override: 1=force SYCL graphs, 0=force eager (default: eager TP1, graphs TP2)
   ONEAPI_ROOT             Intel oneAPI install prefix (default /opt/intel/oneapi)
   ONEAPI_SETVARS          path to Intel oneAPI setvars.sh (default \$ONEAPI_ROOT/setvars.sh)
@@ -113,7 +103,7 @@ case "${1:-help}" in
 esac
 
 # ---- settings: config file, then the environment on top ----------------------------------------------
-VARS=(QWENGINE_MODELS_ROOT QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE QWENGINE_PLE_RESIDENCY QW_SYCL_GRAPH ONEAPI_ROOT ONEAPI_SETVARS)
+VARS=(QWENGINE_MODELS_ROOT QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE QWENGINE_PLE_RESIDENCY QWENGINE_BUILD_DIR QW_SYCL_GRAPH ONEAPI_ROOT ONEAPI_SETVARS)
 declare -A explicit=()
 for name in "${VARS[@]}"; do
   if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
@@ -125,6 +115,23 @@ if [[ -r "$CONFIG" ]]; then
   set -u
 fi
 for name in "${!explicit[@]}"; do printf -v "$name" '%s' "${explicit[$name]}"; done
+
+# Build directory: QWENGINE_BUILD_DIR (environment or config; absolute, or relative to ROOT) wins.
+# Otherwise prefer the Intel Arc Pro B70 AOT build (build-bmg/), falling back to other build dirs
+# if present.
+if [[ -n "${QWENGINE_BUILD_DIR:-}" ]]; then
+  if [[ "$QWENGINE_BUILD_DIR" == /* ]]; then BUILD="$QWENGINE_BUILD_DIR"; else BUILD="$ROOT/$QWENGINE_BUILD_DIR"; fi
+elif [[ -x "$ROOT/build-bmg/apps/qwengine-serve" ]]; then
+  BUILD="$ROOT/build-bmg"
+elif [[ -x "$ROOT/build-pvc/apps/qwengine-serve" ]]; then
+  BUILD="$ROOT/build-pvc"
+elif [[ -x "$ROOT/build-install/apps/qwengine-serve" ]]; then
+  BUILD="$ROOT/build-install"
+else
+  BUILD="$ROOT/build"
+fi
+SERVER="$BUILD/apps/qwengine-serve"
+PROFILE="$BUILD/profile.env"
 
 [[ -x "$SERVER" ]] \
   || die "qwengine-serve is not built ($SERVER). Run: bash $ROOT/setup.sh --build"
@@ -532,7 +539,7 @@ cmd_status() {
     state="unit $UNIT: $(unit_state)"
   fi
   say "Server:  $state"
-  say "Binary:  $(display_path "$SERVER")"
+  say "Binary:  $(display_path "$SERVER") (build dir $(display_path "$BUILD")${QWENGINE_BUILD_DIR:+, from QWENGINE_BUILD_DIR})"
   say "Config:  TP=$QWENGINE_TP ctx=$QWENGINE_CTX snapshots=$QWENGINE_SNAPSHOTS dflash=$( [[ -n "$QWENGINE_DFLASH_DIR" ]] && display_path "$QWENGINE_DFLASH_DIR" || printf 'off' ) prewarm_ple=$QWENGINE_PREWARM_PLE ple_residency=$QWENGINE_PLE_RESIDENCY"
   say "Model:   $(display_path "$QWENGINE_MODEL_DIR") (id: $QWENGINE_MODEL_ID)"
   if health="$(http_get /health)"; then
