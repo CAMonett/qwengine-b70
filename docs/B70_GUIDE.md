@@ -144,7 +144,8 @@ Fixed VRAM on Rank 0 (with DFlash2 + `--prefill-chunk 4096`): **`~12.5 GiB`** (`
 - **Decode speed vs. context:** QSA attends to at most 512 top blocks (`2,048` KV tokens) regardless of context length; only the lightweight 4-head indexer scans linearly (`640 B/tok`), so decode remains fast (`~90–125+ tok/s`) even at very long contexts.
 
 ### Host RAM & PLE Prewarm Note
-- The PLE n-gram table (`19.07 GiB`) is `mmap`'d in host RAM (`MADV_RANDOM`) and registered with Level Zero (`zexDriverImportExternalPointer`).
+- The PLE n-gram table (`19.07 GiB`) is `mmap`'d from the checkpoint shards (`MADV_RANDOM`) and is read only by the CPU (`PleStore::gather_tokens`); it is **not** registered with Level Zero. Only the embedding table goes through `zexDriverImportExternalPointer` (`src/model/weights.cpp`, `HostRegion::register_with_cuda`).
+- `--ple-residency mmap|anon` (default `mmap`): `anon` copies the table at startup into one 2 MiB-aligned anonymous region (`MADV_HUGEPAGE`, best-effort `mlock2`), so page-cache reclaim cannot evict it. Run the service with `MemorySwapMax=0` (`QWENGINE_PLE_RESIDENCY=anon qwengine start` adds it) so the anonymous pages are not swapped out.
 - If checkpoints live on slower/encrypted/USB storage or in a dedicated PLE shard (`model-fp8-mtp-ple.safetensors` in the abliterated checkpoint), cold random 4 KB page faults can throttle first-turn decode speed.
 - Control sequential PLE prewarming with `QWENGINE_PREWARM_PLE=auto|sync|bg|off` (or run `qwengine-b70 prewarm`). `qwengine-b70-use-abliterated` and `qwengine-b70-use-fp8` default to `sync` so the first prompt runs at full RAM speed; `qwengine-b70-use-stock` defaults to `auto` (background prewarm when host RAM ≥ 36 GiB).
 - Each `--snapshots` slot stores a pinned host-RAM copy of `ModelState` (`~0.7 GiB` at 128K, `~5.8 GiB` at 1M with `k8v8`).
