@@ -100,3 +100,11 @@ if(TARGET qwengine_engine AND TARGET qwengine_kernels_qsa AND TARGET qwengine_ke
     CUDA::cudart)
   add_test(NAME paged_parallel COMMAND test_paged_parallel)
 endif()
+
+# Host-only (no GPU): PleStore mmap vs anon residency on a synthetic multi-file checkpoint.
+if(TARGET qwengine_io)
+  add_executable(test_ple_residency test_ple_residency.cpp)
+  qwengine_internal_includes(test_ple_residency)
+  target_link_libraries(test_ple_residency PRIVATE qwengine_io qwengine_core qwengine::json)
+  add_test(NAME ple_residency COMMAND test_ple_residency)
+endif()
