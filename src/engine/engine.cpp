@@ -434,6 +434,7 @@ void Engine::Impl::start_runtime() {
     ro.mtp          = mtp;
     ro.vision       = options.vision;
     ro.read_threads = options.read_threads;
+    ro.ple_residency = options.ple_anon ? io::PleResidency::Anon : io::PleResidency::Mmap;
     ro.tp_size      = options.tp_size;
     ro.devices      = options.tp_size == 2 ? options.devices
                                            : std::array<int, 2>{options.device, options.device};

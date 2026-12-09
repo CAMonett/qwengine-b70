@@ -112,6 +112,9 @@ struct EngineOptions {
     bool vision              = true;
     VisionMediaOptions vision_media;
     std::uint32_t snapshots  = 6;
+    // PLE n-gram table residency: false = mmap the checkpoint (page cache, default),
+    // true = copy into an anonymous THP-backed region at startup (--ple-residency anon).
+    bool ple_anon            = false;
     // Default seed for requests that do not set SamplingOverrides::seed. Unset = random per
     // request (drawn once at submit and reported in ResolvedSamplingParameters).
     std::optional<std::uint64_t> seed;

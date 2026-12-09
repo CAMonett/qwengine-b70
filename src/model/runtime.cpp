@@ -94,6 +94,15 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         }
 
         SafetensorsModel sf(options_.model_dir);
+        // Build the PLE store before streaming the weights: in anon mode this fills the
+        // 19 GiB table first, so the ~46 GB weight stream through the page cache does not age it.
+        {
+            const int32_t eos =
+                config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+            io::PleStoreOptions popt;
+            popt.residency = options_.ple_residency;
+            ple_store_     = std::make_unique<io::PleStore>(sf, eos, popt);
+        }
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
             WeightsOptions wopt;
@@ -164,10 +173,6 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
                          double(vocab.size()) * dims::kHidden / double(1 << 20),
                          has_dflash ? " + 512-token per-sequence supplement" : "");
         }
-
-        const int32_t eos =
-            config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-        ple_store_ = std::make_unique<io::PleStore>(sf, eos);
 
         for (int r = 0; r < tp_size_; ++r) {
             CUDA_CHECK(cudaSetDevice(devices_[std::size_t(r)]));
@@ -836,7 +841,8 @@ std::string ModelRuntime::summary() const {
       << "NVFP4 experts " << double(weights_[0].experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_[0]->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_[0]->bytes()) / kGiB << " GiB, "
-      << "PLE mmap " << double(ple_store_->table_bytes()) / kGiB << " GiB, "
+      << "PLE " << io::ple_residency_name(ple_store_->residency()) << " "
+      << double(ple_store_->table_bytes()) / kGiB << " GiB, "
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"

@@ -50,6 +50,7 @@ struct RuntimeOptions {
     int tp_size                      = 1;
     std::array<int, 2> devices       = {0, 1};
     int32_t max_parallel             = 1;
+    io::PleResidency ple_residency   = io::PleResidency::Mmap;
 };
 
 struct ImageSpan {

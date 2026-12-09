@@ -139,6 +139,15 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
             parse_u64(value("--vision-max-media-bytes"), "vision-max-media-bytes"));
     } else if (arg == "--read-threads") {
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
+    } else if (arg == "--ple-residency") {
+        const std::string_view v(value("--ple-residency"));
+        if (v == "mmap") {
+            options.ple_anon = false;
+        } else if (v == "anon") {
+            options.ple_anon = true;
+        } else {
+            throw std::invalid_argument("--ple-residency must be mmap or anon");
+        }
     } else if (arg == "--snapshots") {
         options.snapshots = parse_u32(value("--snapshots"), "snapshots");
     } else if (arg == "--device") {
@@ -256,6 +265,8 @@ std::string engine_flags_usage() {
            "  --no-cuda-graph           eager decode steps\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
+           "  --ple-residency mmap|anon PLE n-gram table: mmap the checkpoint (default) or copy it\n"
+           "                            into anonymous THP memory at startup (pair with MemorySwapMax=0)\n"
            "  --device N                CUDA device for TP1 (default 0)\n"
            "  --tp 1|2                  tensor parallelism degree (default 1)\n"
            "  --devices D0,D1           CUDA device pair for --tp 2 (default 0,1)\n"
