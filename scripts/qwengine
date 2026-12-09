@@ -58,6 +58,9 @@ Settings: environment variables, or shell assignments in $CONFIG (the environmen
   QWENGINE_EXTRA_ARGS     extra server flags, split on whitespace (e.g. "--kv k8v4 --no-thinking")
   QWENGINE_START_TIMEOUT  seconds start waits for /health (default 180)
   QWENGINE_PREWARM_PLE    prewarm 19.07 GiB PLE table into RAM: auto (default), sync, bg, or off
+  QWENGINE_PLE_RESIDENCY  PLE table residency: mmap (default, page cache) or anon (copied into
+                          anonymous THP memory at startup; the systemd unit then gets
+                          MemorySwapMax=0 and the page-cache prewarm is skipped)
   QW_SYCL_GRAPH           optional override: 1=force SYCL graphs, 0=force eager (default: eager TP1, graphs TP2)
   ONEAPI_ROOT             Intel oneAPI install prefix (default /opt/intel/oneapi)
   ONEAPI_SETVARS          path to Intel oneAPI setvars.sh (default \$ONEAPI_ROOT/setvars.sh)
@@ -110,7 +113,7 @@ case "${1:-help}" in
 esac
 
 # ---- settings: config file, then the environment on top ----------------------------------------------
-VARS=(QWENGINE_MODELS_ROOT QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE QW_SYCL_GRAPH ONEAPI_ROOT ONEAPI_SETVARS)
+VARS=(QWENGINE_MODELS_ROOT QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE QWENGINE_PLE_RESIDENCY QW_SYCL_GRAPH ONEAPI_ROOT ONEAPI_SETVARS)
 declare -A explicit=()
 for name in "${VARS[@]}"; do
   if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
@@ -202,7 +205,12 @@ QWENGINE_DEVICE="${QWENGINE_DEVICE:-0}"
 QWENGINE_EXTRA_ARGS="${QWENGINE_EXTRA_ARGS-}"
 QWENGINE_START_TIMEOUT="${QWENGINE_START_TIMEOUT:-180}"
 QWENGINE_PREWARM_PLE="${QWENGINE_PREWARM_PLE:-auto}"
-export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE
+QWENGINE_PLE_RESIDENCY="${QWENGINE_PLE_RESIDENCY:-mmap}"
+case "$QWENGINE_PLE_RESIDENCY" in
+  mmap|anon) ;;
+  *) printf 'qwengine: QWENGINE_PLE_RESIDENCY must be mmap or anon (got %s)\n' "$QWENGINE_PLE_RESIDENCY" >&2; exit 2 ;;
+esac
+export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_SNAPSHOTS QWENGINE_MODEL_DIR QWENGINE_MODEL_ID QWENGINE_DFLASH_DIR QWENGINE_TP QWENGINE_DEVICES QWENGINE_DEVICE QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT QWENGINE_PREWARM_PLE QWENGINE_PLE_RESIDENCY
 
 # ---- helpers --------------------------------------------------------------------------------------
 set_endpoint() {
@@ -303,6 +311,12 @@ ensure_oneapi_runtime() {
 }
 
 resolve_prewarm_mode() {
+  # anon residency copies the table into process memory at startup; a page-cache prewarm
+  # would only re-read 19 GiB that the server just dropped from the cache.
+  if [[ "$QWENGINE_PLE_RESIDENCY" == "anon" ]]; then
+    say "off"
+    return 0
+  fi
   case "${QWENGINE_PREWARM_PLE,,}" in
     0|off|false|no|none) say "off" ;;
     1|on|true|yes|sync)  say "sync" ;;
@@ -374,6 +388,7 @@ cmd_serve() {
     --ctx "$QWENGINE_CTX"
     --prefill-chunk "$QWENGINE_PREFILL_CHUNK"
     --snapshots "$QWENGINE_SNAPSHOTS"
+    --ple-residency "$QWENGINE_PLE_RESIDENCY"
     --tp "$QWENGINE_TP"
     "${profile_flags[@]}"
   )
@@ -423,11 +438,15 @@ cmd_start() {
     for name in "${VARS[@]}"; do
       if [[ -v $name ]]; then env+=("--setenv=$name=${!name}"); fi
     done
+    local props=()
+    # anon residency: keep the 19 GiB anonymous PLE table out of swap (no root needed; mlock2
+    # is only best-effort because RLIMIT_MEMLOCK is usually 8 MiB for user services).
+    if [[ "$QWENGINE_PLE_RESIDENCY" == "anon" ]]; then props+=(-p MemorySwapMax=0); fi
     systemd-run --user --quiet --unit="$UNIT" --collect --service-type=exec \
       --description="Qwen4-35B-A3B NVFP4 (qwengine-b70 TP=$QWENGINE_TP) on $HOST:$PORT" \
       --working-directory="$ROOT" --property=TimeoutStopSec=30 \
       --setenv=_QWENGINE_FROM_START=1 \
-      "${env[@]}" "$SELF" serve "$@" \
+      "${props[@]}" "${env[@]}" "$SELF" serve "$@" \
       || unit_running || die "systemd-run could not start the user unit $UNIT."
     say "Started user unit $UNIT (TP=$QWENGINE_TP, ctx=$QWENGINE_CTX, model=$QWENGINE_MODEL_ID); loading..."
   else
@@ -514,7 +533,7 @@ cmd_status() {
   fi
   say "Server:  $state"
   say "Binary:  $(display_path "$SERVER")"
-  say "Config:  TP=$QWENGINE_TP ctx=$QWENGINE_CTX snapshots=$QWENGINE_SNAPSHOTS dflash=$( [[ -n "$QWENGINE_DFLASH_DIR" ]] && display_path "$QWENGINE_DFLASH_DIR" || printf 'off' ) prewarm_ple=$QWENGINE_PREWARM_PLE"
+  say "Config:  TP=$QWENGINE_TP ctx=$QWENGINE_CTX snapshots=$QWENGINE_SNAPSHOTS dflash=$( [[ -n "$QWENGINE_DFLASH_DIR" ]] && display_path "$QWENGINE_DFLASH_DIR" || printf 'off' ) prewarm_ple=$QWENGINE_PREWARM_PLE ple_residency=$QWENGINE_PLE_RESIDENCY"
   say "Model:   $(display_path "$QWENGINE_MODEL_DIR") (id: $QWENGINE_MODEL_ID)"
   if health="$(http_get /health)"; then
     models="$(http_get /v1/models || true)"
